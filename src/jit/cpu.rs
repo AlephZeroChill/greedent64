@@ -289,8 +289,13 @@ extern "C" fn cpu_helper_mem_slow(
     let imm = opcode as u16 as i16 as i64 as u64;
     let virt = device.cpu.gpr[rs].wrapping_add(imm);
 
-    // Fast sub-path: KSEG0 RDRAM DCache miss (no TLB exception, no MMIO)
-    if (virt & 0xFF00_0000) == 0x8000_0000 {
+    // Fast sub-path: aligned, sign-extended KSEG0 RDRAM DCache miss (no AddressError/TLB, no MMIO)
+    let kseg0_mask: u64 = match kind {
+        MEM_LB | MEM_LBU | MEM_SB => 0xFFFF_FFFF_FF00_0000,
+        MEM_LH | MEM_LHU | MEM_SH => 0xFFFF_FFFF_FF00_0001,
+        _ => 0xFFFF_FFFF_FF00_0003,
+    };
+    if (virt & kseg0_mask) == 0xFFFF_FFFF_8000_0000 {
         let line = device::cache::dcache_line(virt);
         if device.memory.dcache[line].valid && device.memory.dcache[line].dirty {
             ctx.had_external_io = 1;
@@ -1843,6 +1848,41 @@ impl CpuJit {
         }
     }
 
+    #[inline]
+    fn icache_lines_coherent(
+        icache: &[device::cache::ICache; 512],
+        rdram: &[u8],
+        page_idx: usize,
+        lines_mask: [u64; 2],
+    ) -> bool {
+        let page_phys = (page_idx as u64) << 12;
+        let page_tag = (page_phys & !0xFFF) as u32;
+        for half in 0..2 {
+            let mut m = lines_mask[half];
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let line_in_page = (half << 6) | bit;
+                let phys_line = page_phys | ((line_in_page as u64) << 5);
+                let ic_idx = ((phys_line >> 5) & 0x1FF) as usize;
+                let entry = &icache[ic_idx];
+                if entry.valid && (entry.tag & 0x1FFF_FFFC) == page_tag {
+                    let base = phys_line as usize;
+                    if base + 32 <= rdram.len() {
+                        for i in 0..8 {
+                            let off = base + i * 4;
+                            let w = u32::from_ne_bytes(rdram[off..off + 4].try_into().unwrap());
+                            if entry.words[i] != w {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Install any finished background-compiled blocks into `pages`, `l1`, and code bitmaps,
     /// verifying that live RDRAM bytes still match `res.lines_hash` so overlay reloads / DMAs
     /// during async compilation can NEVER install stale machine code!
@@ -1850,6 +1890,7 @@ impl CpuJit {
     fn drain_results(
         &mut self,
         rdram: &[u8],
+        icache: &[device::cache::ICache; 512],
         code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
         code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
     ) {
@@ -1874,8 +1915,10 @@ impl CpuJit {
             }
             page.queued_mask[word_idx >> 6] &= !(1u64 << (word_idx & 63));
             let live_hash = Self::hash_rdram_page_lines(rdram, page_idx, res.lines_mask);
-            if live_hash != res.lines_hash {
-                // RDRAM overlay changed while compiling in background: discard stale result!
+            if live_hash != res.lines_hash
+                || !Self::icache_lines_coherent(icache, rdram, page_idx, res.lines_mask)
+            {
+                // RDRAM overlay changed or I-Cache holds stale un-invalidated words: discard!
                 self.orphaned_compiles += 1;
                 continue;
             }
@@ -1941,6 +1984,7 @@ impl CpuJit {
     fn flush_dirty(
         &mut self,
         rdram: &[u8],
+        icache: &[device::cache::ICache; 512],
         code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
         code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
         dirty_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
@@ -1982,6 +2026,12 @@ impl CpuJit {
                         Some(page) => {
                             let live = Self::hash_rdram_page_lines(rdram, page_idx, code_lines[page_idx]);
                             live != page.lines_hash
+                                || !Self::icache_lines_coherent(
+                                    icache,
+                                    rdram,
+                                    page_idx,
+                                    code_lines[page_idx],
+                                )
                         }
                         None => true,
                     };
@@ -2033,13 +2083,14 @@ impl CpuJit {
     fn lookup_or_queue(
         &mut self,
         rdram: &[u8],
+        icache: &[device::cache::ICache; 512],
         code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
         code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
         entry_pc: u64,
         fr_mode: bool,
         cur_cycles: u64,
     ) -> usize {
-        self.drain_results(rdram, code_pages, code_lines);
+        self.drain_results(rdram, icache, code_pages, code_lines);
 
         let phys = entry_pc & 0x1FFF_FFFF;
         let page_idx = (phys >> 12) as usize;
@@ -2110,6 +2161,10 @@ impl CpuJit {
             fr_mode,
             self.allow_tail_chain,
         );
+        if !Self::icache_lines_coherent(icache, rdram, page_idx, lines_mask) {
+            self.orphaned_compiles += 1;
+            return 0;
+        }
         let page = self.pages[page_idx].as_mut().unwrap();
         if page.entries[word_idx] == 0 {
             page.compiled_count = page.compiled_count.saturating_add(1);
@@ -2139,6 +2194,7 @@ impl CpuJit {
     fn get_or_compile_sync(
         &mut self,
         rdram: &[u8],
+        icache: &[device::cache::ICache; 512],
         code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
         code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
         entry_pc: u64,
@@ -2160,6 +2216,12 @@ impl CpuJit {
                 return f;
             }
         }
+        let line_in_page = ((phys >> 5) & 0x7F) as usize;
+        let mut entry_mask = [0u64; 2];
+        entry_mask[line_in_page >> 6] = 1u64 << (line_in_page & 63);
+        if !Self::icache_lines_coherent(icache, rdram, page_idx, entry_mask) {
+            return 0;
+        }
         let page_bytes = copy_page_bytes(rdram, page_idx);
         let compiled_mask = self.pages[page_idx]
             .as_ref()
@@ -2172,6 +2234,10 @@ impl CpuJit {
             fr_mode,
             allow_tail_chain,
         );
+        if !Self::icache_lines_coherent(icache, rdram, page_idx, lines_mask) {
+            self.orphaned_compiles += 1;
+            return 0;
+        }
         let page = self.pages[page_idx].get_or_insert_with(|| CpuPage {
             entries: Box::new([0; WORDS_PER_PAGE]),
             compiled_mask: [0; 16],
@@ -2771,9 +2837,14 @@ fn emit_dcache_load(
     let base = regs.read(fb, h, rs);
     let virt = if imm == 0 { base } else { fb.ins().iadd_imm_s(base, imm) };
 
-    // Branchless check: KSEG0 RDRAM AND DCache hit (line_idx is always in 0..512, safe to probe!)
-    let seg = fb.ins().band_imm_s(virt, 0xFF00_0000u64 as i64);
-    let is_kseg0 = fb.ins().icmp_imm_s(IntCC::Equal, seg, 0x8000_0000u64 as i64);
+    // Branchless check: sign-extended aligned KSEG0 RDRAM AND DCache hit (line_idx is in 0..512)
+    let kseg0_mask: u64 = match kind {
+        MEM_LB | MEM_LBU => 0xFFFF_FFFF_FF00_0000,
+        MEM_LH | MEM_LHU => 0xFFFF_FFFF_FF00_0001,
+        _ => 0xFFFF_FFFF_FF00_0003,
+    };
+    let seg = fb.ins().band_imm_s(virt, kseg0_mask as i64);
+    let is_kseg0 = fb.ins().icmp_imm_s(IntCC::Equal, seg, 0xFFFF_FFFF_8000_0000u64 as i64);
 
     let phys_raw = fb.ins().band_imm_s(virt, 0x1FFF_FFFF);
     let phys_aligned = match kind {
@@ -2923,8 +2994,13 @@ fn emit_dcache_store(
         fb.ins().ireduce(types::I32, v64)
     };
 
-    let seg = fb.ins().band_imm_s(virt, 0xFF00_0000u64 as i64);
-    let is_kseg0 = fb.ins().icmp_imm_s(IntCC::Equal, seg, 0x8000_0000u64 as i64);
+    let kseg0_mask: u64 = match kind {
+        MEM_SB => 0xFFFF_FFFF_FF00_0000,
+        MEM_SH => 0xFFFF_FFFF_FF00_0001,
+        _ => 0xFFFF_FFFF_FF00_0003,
+    };
+    let seg = fb.ins().band_imm_s(virt, kseg0_mask as i64);
+    let is_kseg0 = fb.ins().icmp_imm_s(IntCC::Equal, seg, 0xFFFF_FFFF_8000_0000u64 as i64);
 
     let phys_raw = fb.ins().band_imm_s(virt, 0x1FFF_FFFF);
     let phys_aligned = match kind {
@@ -3994,6 +4070,7 @@ pub fn run(device: &mut device::Device) {
             if device.jit.cpu_any_dirty {
                 jit.flush_dirty(
                     &device.rdram.mem,
+                    &device.memory.icache,
                     &mut device.jit.cpu_code_pages,
                     &mut device.jit.cpu_code_lines,
                     &mut device.jit.cpu_dirty_pages,
@@ -4003,10 +4080,10 @@ pub fn run(device: &mut device::Device) {
                 device.jit.cpu_any_dirty = false;
             }
 
-            // Only JIT KSEG0 RDRAM code when not mid-delay-slot
+            // Only JIT sign-extended KSEG0 RDRAM code when not mid-delay-slot
             let pc = ctx.pc;
             let phys = pc & 0x1FFF_FFFF;
-            if (pc & 0xFF00_0000) != 0x8000_0000
+            if (pc & 0xFFFF_FFFF_FF00_0000) != 0xFFFF_FFFF_8000_0000
                 || (pc & 3) != 0
                 || phys >= rdram_limit
                 || device.cpu.branch_state.state != device::cpu::State::Step
@@ -4025,6 +4102,7 @@ pub fn run(device: &mut device::Device) {
                 != 0;
             let func = jit.lookup_or_queue(
                 &device.rdram.mem,
+                &device.memory.icache,
                 &mut device.jit.cpu_code_pages,
                 &mut device.jit.cpu_code_lines,
                 pc,
@@ -4101,6 +4179,7 @@ pub fn run(device: &mut device::Device) {
                     if !device.jit.cpu_any_dirty {
                         jit.drain_results(
                             &device.rdram.mem,
+                            &device.memory.icache,
                             &mut device.jit.cpu_code_pages,
                             &mut device.jit.cpu_code_lines,
                         );
@@ -4119,6 +4198,7 @@ pub fn run(device: &mut device::Device) {
                 if !device.jit.cpu_any_dirty {
                     jit.drain_results(
                         &device.rdram.mem,
+                        &device.memory.icache,
                         &mut device.jit.cpu_code_pages,
                         &mut device.jit.cpu_code_lines,
                     );
@@ -4172,6 +4252,7 @@ pub fn run(device: &mut device::Device) {
                 if !device.jit.cpu_any_dirty {
                     jit.drain_results(
                         &device.rdram.mem,
+                        &device.memory.icache,
                         &mut device.jit.cpu_code_pages,
                         &mut device.jit.cpu_code_lines,
                     );
@@ -4251,6 +4332,7 @@ fn run_verified(device: &mut device::Device) {
         if device.jit.cpu_any_dirty {
             jit.flush_dirty(
                 &device.rdram.mem,
+                &device.memory.icache,
                 &mut device.jit.cpu_code_pages,
                 &mut device.jit.cpu_code_lines,
                 &mut device.jit.cpu_dirty_pages,
@@ -4262,7 +4344,7 @@ fn run_verified(device: &mut device::Device) {
 
         let pc = device.cpu.pc;
         let phys = pc & 0x1FFF_FFFF;
-        if (pc & 0xFF00_0000) != 0x8000_0000
+        if (pc & 0xFFFF_FFFF_FF00_0000) != 0xFFFF_FFFF_8000_0000
             || (pc & 3) != 0
             || phys >= rdram_limit
             || device.cpu.branch_state.state != device::cpu::State::Step
@@ -4276,12 +4358,17 @@ fn run_verified(device: &mut device::Device) {
             != 0;
         let func = jit.get_or_compile_sync(
             &device.rdram.mem,
+            &device.memory.icache,
             &mut device.jit.cpu_code_pages,
             &mut device.jit.cpu_code_lines,
             pc,
             fr_mode,
             verify_tail,
         );
+        if func == 0 {
+            step_cpu_interpreter_one(device);
+            continue;
+        }
 
         let pre_gpr = device.cpu.gpr;
         let pre_hi = device.cpu.hi;
