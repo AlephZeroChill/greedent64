@@ -115,6 +115,7 @@ fn copy_rdram_to_pif(rdram: &[u8], addr: usize, ram: &mut [u8]) {
 
 fn copy_pif_to_rdram(device: &mut device::Device, addr: usize) {
     ui::video::check_rdram_write(addr as u32, device::pif::PIF_RAM_SIZE as u32);
+    device.jit.invalidate_cpu_range(addr as u32, device::pif::PIF_RAM_SIZE as u32);
     let (words, _) = device.pif.ram.as_chunks::<4>();
     for (i, word) in words.iter().enumerate() {
         let offset = addr + i * 4;

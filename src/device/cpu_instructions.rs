@@ -641,9 +641,13 @@ pub fn cache(device: &mut device::Device, opcode: u32) {
     match rt(opcode) {
         0x00 => {
             //icache index invalidate (the ptag is replaced with the one of the address)
+            let old_addr = ((device.memory.icache[icache_line].tag
+                | (device.memory.icache[icache_line].index) as u32)
+                & 0x1fff_fffc) as u64;
             device.memory.icache[icache_line].valid = false;
             device.memory.icache[icache_line].tag = ptag;
-            device.jit.invalidate_cpu_page(phys_address)
+            device.jit.invalidate_cpu_line(old_addr);
+            device.jit.invalidate_cpu_line(phys_address)
         }
         0x04 => {
             //icache load tag

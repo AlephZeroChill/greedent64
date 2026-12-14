@@ -99,6 +99,33 @@ struct CompileResult {
     page_epoch: u32,
     func: usize,
     lines_mask: [u64; 2],
+    /// 64-bit FNV-1a hash of every 32-byte line in `lines_mask` at compile time.
+    /// Verified against live RDRAM in `drain_results` before installation so an overlay
+    /// load/DMA while a background job is in flight can NEVER install stale machine code!
+    lines_hash: u64,
+}
+
+/// Fast 64-bit FNV-1a hash of the 32-byte lines selected by `lines_mask` inside a 4 KiB page.
+#[inline]
+fn hash_page_lines(page_slice: &[u8], lines_mask: [u64; 2]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for half in 0..2 {
+        let mut mask = lines_mask[half];
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let line = half * 64 + bit;
+            let base = line * 32;
+            if base + 32 <= page_slice.len() {
+                for off in (base..base + 32).step_by(8) {
+                    let w = u64::from_ne_bytes(page_slice[off..off + 8].try_into().unwrap());
+                    h ^= w;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+        }
+    }
+    h
 }
 
 struct CpuCompiler {
@@ -1291,6 +1318,11 @@ impl CpuCompiler {
             let blk = pc_blocks[&start_pc];
             fb.switch_to_block(blk);
             regs.begin_block();
+            // Always record every leader's 32-byte line in `lines_mask` (even for immediate
+            // interp-exit stubs like `CACHE` or unsafe delay slots) so overlay overwrites
+            // are always tracked!
+            let start_pline = ((start_pc >> 5) & 0x7F) as usize;
+            lines_mask[start_pline >> 6] |= 1u64 << (start_pline & 63);
 
             // Check cycle slack once per basic block -> guarantees 100% cycle-exact event timing
             // with ZERO per-instruction event checks!
@@ -1700,6 +1732,7 @@ impl CpuJit {
                                 job.fr_mode,
                                 true,
                             );
+                            let lines_hash = hash_page_lines(&job.page_bytes[..], lines_mask);
                             if r_tx
                                 .send(CompileResult {
                                     entry_pc: job.entry_pc,
@@ -1707,6 +1740,7 @@ impl CpuJit {
                                     page_epoch: job.page_epoch,
                                     func,
                                     lines_mask,
+                                    lines_hash,
                                 })
                                 .is_err()
                             {
@@ -1742,10 +1776,13 @@ impl CpuJit {
         }
     }
 
-    /// Install any finished background-compiled blocks into `pages`, `l1`, and code bitmaps.
+    /// Install any finished background-compiled blocks into `pages`, `l1`, and code bitmaps,
+    /// verifying that live RDRAM bytes still match `res.lines_hash` so overlay reloads / DMAs
+    /// during async compilation can NEVER install stale machine code!
     #[inline(always)]
     fn drain_results(
         &mut self,
+        rdram: &[u8],
         code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
         code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
     ) {
@@ -1765,9 +1802,21 @@ impl CpuJit {
             if page.epoch != res.page_epoch {
                 continue;
             }
+            page.queued_mask[word_idx >> 6] &= !(1u64 << (word_idx & 63));
+            let base = page_idx << 12;
+            let live_hash = if base + 4096 <= rdram.len() {
+                hash_page_lines(&rdram[base..base + 4096], res.lines_mask)
+            } else if base < rdram.len() {
+                hash_page_lines(&rdram[base..], res.lines_mask)
+            } else {
+                0
+            };
+            if live_hash != res.lines_hash {
+                // RDRAM overlay changed while compiling in background: discard stale result!
+                continue;
+            }
             page.entries[word_idx] = res.func;
             page.compiled_mask[word_idx >> 6] |= 1u64 << (word_idx & 63);
-            page.queued_mask[word_idx >> 6] &= !(1u64 << (word_idx & 63));
             code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
             code_lines[page_idx][0] |= res.lines_mask[0];
             code_lines[page_idx][1] |= res.lines_mask[1];
@@ -1849,7 +1898,7 @@ impl CpuJit {
         entry_pc: u64,
         fr_mode: bool,
     ) -> usize {
-        self.drain_results(code_pages, code_lines);
+        self.drain_results(rdram, code_pages, code_lines);
 
         let phys = entry_pc & 0x1FFF_FFFF;
         let page_idx = (phys >> 12) as usize;
@@ -3805,10 +3854,13 @@ pub fn run(device: &mut device::Device) {
                     ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
                     ctx.next_event = device.cpu.next_event_count;
                     ctx.pc = device.cpu.pc;
-                    jit.drain_results(
-                        &mut device.jit.cpu_code_pages,
-                        &mut device.jit.cpu_code_lines,
-                    );
+                    if !device.jit.cpu_any_dirty {
+                        jit.drain_results(
+                            &device.rdram.mem,
+                            &mut device.jit.cpu_code_pages,
+                            &mut device.jit.cpu_code_lines,
+                        );
+                    }
                 }
             }
             EXIT_EVENT => {
@@ -3820,10 +3872,13 @@ pub fn run(device: &mut device::Device) {
                 ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
                 ctx.next_event = device.cpu.next_event_count;
                 ctx.pc = device.cpu.pc;
-                jit.drain_results(
-                    &mut device.jit.cpu_code_pages,
-                    &mut device.jit.cpu_code_lines,
-                );
+                if !device.jit.cpu_any_dirty {
+                    jit.drain_results(
+                        &device.rdram.mem,
+                        &mut device.jit.cpu_code_pages,
+                        &mut device.jit.cpu_code_lines,
+                    );
+                }
             }
             EXIT_NEAR_EVENT => {
                 device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
@@ -3870,10 +3925,13 @@ pub fn run(device: &mut device::Device) {
                 ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
                 ctx.next_event = device.cpu.next_event_count;
                 ctx.pc = device.cpu.pc;
-                jit.drain_results(
-                    &mut device.jit.cpu_code_pages,
-                    &mut device.jit.cpu_code_lines,
-                );
+                if !device.jit.cpu_any_dirty {
+                    jit.drain_results(
+                        &device.rdram.mem,
+                        &mut device.jit.cpu_code_pages,
+                        &mut device.jit.cpu_code_lines,
+                    );
+                }
             }
             EXIT_INTERP_STEP => {
                 device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
