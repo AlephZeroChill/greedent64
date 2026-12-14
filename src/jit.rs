@@ -27,6 +27,7 @@ pub struct JitState {
     pub(crate) cpu_dirty_pages: [u64; CPU_JIT_PAGE_WORDS],
     pub(crate) cpu_any_dirty: bool,
     pub(crate) cpu_invalidate_all: bool,
+    pub(crate) cpu_verify_all: bool,
     pub(crate) cpu: Option<Box<cpu::CpuJit>>,
 }
 
@@ -44,6 +45,7 @@ impl Clone for JitState {
             cpu_dirty_pages: [0; CPU_JIT_PAGE_WORDS],
             cpu_any_dirty: false,
             cpu_invalidate_all: true,
+            cpu_verify_all: false,
             cpu: None,
         }
     }
@@ -68,6 +70,7 @@ impl Default for JitState {
             cpu_dirty_pages: [0; CPU_JIT_PAGE_WORDS],
             cpu_any_dirty: false,
             cpu_invalidate_all: false,
+            cpu_verify_all: false,
             cpu: None,
         }
     }
@@ -154,9 +157,12 @@ impl JitState {
         self.cpu_any_dirty = true;
     }
 
-    pub fn invalidate_all(&mut self) {
+    /// Called on savestate/rollback/rewind load: re-verifies only compiled CPU code pages
+    /// against live RDRAM hashes so unchanged code (e.g. rollback frames) incurs zero recompiles.
+    pub fn on_state_loaded(&mut self) {
         self.invalidate_rsp();
-        self.invalidate_cpu_all();
+        self.cpu_verify_all = true;
+        self.cpu_any_dirty = true;
     }
 }
 

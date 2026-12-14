@@ -8,7 +8,7 @@ use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
-use std::mem::offset_of;
+use std::mem::{ManuallyDrop, offset_of};
 
 const IMEM_SIZE: usize = 0x1000;
 const IMEM_WORDS: usize = IMEM_SIZE / 4;
@@ -39,7 +39,7 @@ struct CachedImem {
 }
 
 pub struct RspJit {
-    module: JITModule,
+    module: ManuallyDrop<JITModule>,
     ctx: Context,
     fb_ctx: FunctionBuilderContext,
     programs: FxHashMap<u64, Vec<CachedImem>>,
@@ -65,6 +65,17 @@ pub struct RspJit {
 // SAFETY: RspJit is exclusively owned by a single Device (never shared concurrently),
 // and `active_entries` points into heap-boxed memory owned by `self.programs`.
 unsafe impl Send for RspJit {}
+
+impl Drop for RspJit {
+    fn drop(&mut self) {
+        self.programs.clear();
+        self.active_entries = std::ptr::null_mut();
+        unsafe {
+            let m = ManuallyDrop::take(&mut self.module);
+            m.free_memory();
+        }
+    }
+}
 
 // ============================================================================
 // Runtime helpers called from Cranelift-generated RSP code
@@ -390,7 +401,7 @@ impl RspJit {
 
         let ctx = module.make_context();
         Self {
-            module,
+            module: ManuallyDrop::new(module),
             ctx,
             fb_ctx: FunctionBuilderContext::new(),
             programs: FxHashMap::default(),

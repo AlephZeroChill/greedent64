@@ -9,7 +9,7 @@ use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
-use std::mem::{offset_of, size_of};
+use std::mem::{ManuallyDrop, offset_of, size_of};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
@@ -21,6 +21,9 @@ const COMPILE_THRESHOLD: u8 = 48;
 const ASYNC_COMPILE_THRESHOLD: u8 = 16;
 const CYCLES_PER_FRAME: u64 = 1_562_500;
 const MAX_COMPILES_PER_FRAME: u32 = 12;
+/// Reclaim executable JITModule mmap memory once this many orphaned compiled blocks accumulate
+/// across flushes/overlay reloads so long sessions stay strictly memory-bounded.
+const MAX_ORPHANED_COMPILES: u64 = 48_000;
 const L1_CACHE_SIZE: usize = 16384;
 const L1_CACHE_MASK: usize = L1_CACHE_SIZE - 1;
 const COP0_STATUS_WRITE_MASK: u64 = 0b11111111010101111111111111111111;
@@ -83,6 +86,10 @@ struct CpuPage {
     queued_mask: [u64; 16],
     hits: Box<[u8; WORDS_PER_PAGE]>,
     epoch: u32,
+    compiled_count: u16,
+    /// FNV-1a hash of all 32-byte lines marked in `code_lines[page_idx]` when last installed.
+    /// Checked on savestate/rollback loads so unchanged code pages incur zero recompiles.
+    lines_hash: u64,
 }
 
 struct CompileJob {
@@ -92,6 +99,11 @@ struct CompileJob {
     page_epoch: u32,
     page_bytes: Box<[u8; 4096]>,
     compiled_mask: [u64; 16],
+}
+
+enum WorkerMsg {
+    Compile(CompileJob),
+    Reset(mpsc::SyncSender<()>),
 }
 
 struct CompileResult {
@@ -130,7 +142,7 @@ fn hash_page_lines(page_slice: &[u8], lines_mask: [u64; 2]) -> u64 {
 }
 
 struct CpuCompiler {
-    module: JITModule,
+    module: ManuallyDrop<JITModule>,
     ctx: Context,
     fb_ctx: FunctionBuilderContext,
     next_fn_id: u64,
@@ -148,12 +160,23 @@ struct CpuCompiler {
     fn_ddivu: FuncId,
 }
 
+impl Drop for CpuCompiler {
+    fn drop(&mut self) {
+        unsafe {
+            let m = ManuallyDrop::take(&mut self.module);
+            m.free_memory();
+        }
+    }
+}
+
 pub struct CpuJit {
-    /// Holds the `extern "C"` -> `CallConv::Tail` trampoline and synchronous compiler.
-    local_compiler: CpuCompiler,
+    /// Dedicated persistent module holding ONLY the tiny `extern "C"` -> `CallConv::Tail` trampoline.
+    _trampoline_compiler: CpuCompiler,
     trampoline: CpuTrampolineFn,
+    /// Synchronous fallback/verify compiler (reclaimable independently of the trampoline).
+    local_compiler: CpuCompiler,
     /// Background 2-tier compiler threads (opt-out via `GOPHER64_NO_ASYNC_JIT=1`).
-    job_txs: Vec<mpsc::Sender<CompileJob>>,
+    job_txs: Vec<mpsc::Sender<WorkerMsg>>,
     result_rx: Option<mpsc::Receiver<CompileResult>>,
     workers: Vec<JoinHandle<()>>,
     rr_worker: usize,
@@ -162,12 +185,14 @@ pub struct CpuJit {
     allow_tail_chain: bool,
     budget_window_start: u64,
     budget_compiles: u32,
+    orphaned_compiles: u64,
     l1: Box<[L1Entry; L1_CACHE_SIZE]>,
     pages: Vec<Option<CpuPage>>,
     stats_enabled: bool,
     stat_compiles: u64,
     stat_flushes: u64,
     stat_flush_alls: u64,
+    stat_reclaims: u64,
 }
 
 // SAFETY: CpuJit is exclusively owned by a single Device (never shared concurrently).
@@ -1116,7 +1141,7 @@ impl CpuCompiler {
 
         let ctx = module.make_context();
         Self {
-            module,
+            module: ManuallyDrop::new(module),
             ctx,
             fb_ctx: FunctionBuilderContext::new(),
             next_fn_id: 0,
@@ -1705,8 +1730,9 @@ impl CpuJit {
     pub fn new(sync_only: bool) -> Self {
         let use_async = !sync_only && std::env::var_os("GOPHER64_NO_ASYNC_JIT").is_none();
         let allow_tail_chain = !sync_only && std::env::var_os("GOPHER64_NO_TAIL_CHAIN").is_none();
-        let mut local_compiler = CpuCompiler::new("none", false);
-        let trampoline = local_compiler.compile_trampoline();
+        let mut trampoline_compiler = CpuCompiler::new("none", false);
+        let trampoline = trampoline_compiler.compile_trampoline();
+        let local_compiler = CpuCompiler::new("none", false);
 
         let active_epoch = Arc::new(AtomicU64::new(0));
         let mut job_txs = Vec::new();
@@ -1720,7 +1746,7 @@ impl CpuJit {
                 .unwrap_or(2)
                 .clamp(1, 4);
             for idx in 0..n_workers {
-                let (job_tx, job_rx) = mpsc::channel::<CompileJob>();
+                let (job_tx, job_rx) = mpsc::channel::<WorkerMsg>();
                 let r_tx = res_tx.clone();
                 let epoch_ref = Arc::clone(&active_epoch);
                 let tail_flag = allow_tail_chain;
@@ -1729,36 +1755,45 @@ impl CpuJit {
                     .spawn(move || {
                         let mut fast_compiler = CpuCompiler::new("none", false);
                         let mut opt_compiler = CpuCompiler::new("speed", false);
-                        while let Ok(job) = job_rx.recv() {
-                            if job.epoch != epoch_ref.load(Ordering::Relaxed) {
-                                continue;
-                            }
-                            let page_base = job.entry_pc & !0xFFF;
-                            let leaders = discover_cpu_blocks(&job.page_bytes, &job.compiled_mask, job.entry_pc);
-                            let mut sorted_leaders: Vec<u64> = leaders.iter().copied().collect();
-                            sorted_leaders.sort_unstable();
-                            let (_, _, has_loop, _) = scan_superblock_gprs(&job.page_bytes, page_base, &sorted_leaders, &leaders);
-                            let compiler = if has_loop { &mut opt_compiler } else { &mut fast_compiler };
-                            let (func, lines_mask) = compiler.compile_superblock(
-                                &job.page_bytes,
-                                &job.compiled_mask,
-                                job.entry_pc,
-                                job.fr_mode,
-                                tail_flag,
-                            );
-                            let lines_hash = hash_page_lines(&job.page_bytes[..], lines_mask);
-                            if r_tx
-                                .send(CompileResult {
-                                    entry_pc: job.entry_pc,
-                                    epoch: job.epoch,
-                                    page_epoch: job.page_epoch,
-                                    func,
-                                    lines_mask,
-                                    lines_hash,
-                                })
-                                .is_err()
-                            {
-                                break;
+                        while let Ok(msg) = job_rx.recv() {
+                            match msg {
+                                WorkerMsg::Reset(ack) => {
+                                    fast_compiler = CpuCompiler::new("none", false);
+                                    opt_compiler = CpuCompiler::new("speed", false);
+                                    let _ = ack.send(());
+                                }
+                                WorkerMsg::Compile(job) => {
+                                    if job.epoch != epoch_ref.load(Ordering::Relaxed) {
+                                        continue;
+                                    }
+                                    let page_base = job.entry_pc & !0xFFF;
+                                    let leaders = discover_cpu_blocks(&job.page_bytes, &job.compiled_mask, job.entry_pc);
+                                    let mut sorted_leaders: Vec<u64> = leaders.iter().copied().collect();
+                                    sorted_leaders.sort_unstable();
+                                    let (_, _, has_loop, _) = scan_superblock_gprs(&job.page_bytes, page_base, &sorted_leaders, &leaders);
+                                    let compiler = if has_loop { &mut opt_compiler } else { &mut fast_compiler };
+                                    let (func, lines_mask) = compiler.compile_superblock(
+                                        &job.page_bytes,
+                                        &job.compiled_mask,
+                                        job.entry_pc,
+                                        job.fr_mode,
+                                        tail_flag,
+                                    );
+                                    let lines_hash = hash_page_lines(&job.page_bytes[..], lines_mask);
+                                    if r_tx
+                                        .send(CompileResult {
+                                            entry_pc: job.entry_pc,
+                                            epoch: job.epoch,
+                                            page_epoch: job.page_epoch,
+                                            func,
+                                            lines_mask,
+                                            lines_hash,
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     })
@@ -1773,8 +1808,9 @@ impl CpuJit {
         pages.resize_with(CPU_JIT_PAGES, || None);
 
         Self {
-            local_compiler,
+            _trampoline_compiler: trampoline_compiler,
             trampoline,
+            local_compiler,
             job_txs,
             result_rx,
             workers,
@@ -1784,12 +1820,26 @@ impl CpuJit {
             allow_tail_chain,
             budget_window_start: 0,
             budget_compiles: 0,
+            orphaned_compiles: 0,
             l1: Box::new([L1Entry { pc: EMPTY_L1_PC, func: 0 }; L1_CACHE_SIZE]),
             pages,
             stats_enabled: std::env::var_os("GOPHER64_JIT_STATS").is_some(),
             stat_compiles: 0,
             stat_flushes: 0,
             stat_flush_alls: 0,
+            stat_reclaims: 0,
+        }
+    }
+
+    #[inline]
+    fn hash_rdram_page_lines(rdram: &[u8], page_idx: usize, lines_mask: [u64; 2]) -> u64 {
+        let base = page_idx << 12;
+        if base + 4096 <= rdram.len() {
+            hash_page_lines(&rdram[base..base + 4096], lines_mask)
+        } else if base < rdram.len() {
+            hash_page_lines(&rdram[base..], lines_mask)
+        } else {
+            0
         }
     }
 
@@ -1808,35 +1858,36 @@ impl CpuJit {
         };
         while let Ok(res) = rx.try_recv() {
             if res.epoch != self.epoch {
+                self.orphaned_compiles += 1;
                 continue;
             }
             let phys = res.entry_pc & 0x1FFF_FFFF;
             let page_idx = (phys >> 12) as usize;
             let word_idx = ((phys & 0xFFF) >> 2) as usize;
             let Some(page) = &mut self.pages[page_idx] else {
+                self.orphaned_compiles += 1;
                 continue;
             };
             if page.epoch != res.page_epoch {
+                self.orphaned_compiles += 1;
                 continue;
             }
             page.queued_mask[word_idx >> 6] &= !(1u64 << (word_idx & 63));
-            let base = page_idx << 12;
-            let live_hash = if base + 4096 <= rdram.len() {
-                hash_page_lines(&rdram[base..base + 4096], res.lines_mask)
-            } else if base < rdram.len() {
-                hash_page_lines(&rdram[base..], res.lines_mask)
-            } else {
-                0
-            };
+            let live_hash = Self::hash_rdram_page_lines(rdram, page_idx, res.lines_mask);
             if live_hash != res.lines_hash {
                 // RDRAM overlay changed while compiling in background: discard stale result!
+                self.orphaned_compiles += 1;
                 continue;
+            }
+            if page.entries[word_idx] == 0 {
+                page.compiled_count = page.compiled_count.saturating_add(1);
             }
             page.entries[word_idx] = res.func;
             page.compiled_mask[word_idx >> 6] |= 1u64 << (word_idx & 63);
             code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
             code_lines[page_idx][0] |= res.lines_mask[0];
             code_lines[page_idx][1] |= res.lines_mask[1];
+            page.lines_hash = Self::hash_rdram_page_lines(rdram, page_idx, code_lines[page_idx]);
 
             let l1_idx = ((res.entry_pc >> 2) as usize) & L1_CACHE_MASK;
             self.l1[l1_idx].func = res.func;
@@ -1845,21 +1896,56 @@ impl CpuJit {
             self.stat_compiles += 1;
             if self.stats_enabled && self.stat_compiles % 500 == 0 {
                 eprintln!(
-                    "[CPU-JIT] compiles={} page_flushes={} flush_alls={} last_pc={:#x}",
-                    self.stat_compiles, self.stat_flushes, self.stat_flush_alls, res.entry_pc
+                    "[CPU-JIT] compiles={} page_flushes={} flush_alls={} reclaims={} last_pc={:#x}",
+                    self.stat_compiles, self.stat_flushes, self.stat_flush_alls, self.stat_reclaims, res.entry_pc
                 );
             }
         }
+    }
+
+    /// Reclaim executable `JITModule` memory in workers and `local_compiler` once enough
+    /// orphaned blocks accumulate, keeping memory strictly bounded over long play sessions.
+    #[cold]
+    #[inline(never)]
+    fn reclaim_code_cache(
+        &mut self,
+        code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
+        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
+        dirty_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
+    ) {
+        self.stat_reclaims += 1;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.active_epoch.store(self.epoch, Ordering::Relaxed);
+        self.l1.fill(L1Entry { pc: EMPTY_L1_PC, func: 0 });
+        for page in &mut self.pages {
+            *page = None;
+        }
+        *code_pages = [0; CPU_JIT_PAGE_WORDS];
+        code_lines.fill([0; 2]);
+        *dirty_pages = [0; CPU_JIT_PAGE_WORDS];
+        if let Some(rx) = &self.result_rx {
+            while rx.try_recv().is_ok() {}
+        }
+        for tx in &self.job_txs {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.send(WorkerMsg::Reset(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+        self.local_compiler = CpuCompiler::new("none", false);
+        self.orphaned_compiles = 0;
     }
 
     #[cold]
     #[inline(never)]
     fn flush_dirty(
         &mut self,
+        rdram: &[u8],
         code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
         code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
         dirty_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
         invalidate_all: &mut bool,
+        verify_all: &mut bool,
     ) {
         if *invalidate_all {
             self.stat_flush_alls += 1;
@@ -1867,14 +1953,45 @@ impl CpuJit {
             self.active_epoch.store(self.epoch, Ordering::Relaxed);
             self.l1.fill(L1Entry { pc: EMPTY_L1_PC, func: 0 });
             for page in &mut self.pages {
-                *page = None;
+                if let Some(p) = page.take() {
+                    self.orphaned_compiles += p.compiled_count as u64;
+                }
             }
             *code_pages = [0; CPU_JIT_PAGE_WORDS];
             code_lines.fill([0; 2]);
             *dirty_pages = [0; CPU_JIT_PAGE_WORDS];
             *invalidate_all = false;
+            *verify_all = false;
+            if self.orphaned_compiles >= MAX_ORPHANED_COMPILES {
+                self.reclaim_code_cache(code_pages, code_lines, dirty_pages);
+            }
             return;
         }
+
+        // On savestate/rollback load: re-hash only active code pages against live RDRAM so
+        // unchanged code (e.g. rollback frames or static engine pages) incurs ZERO recompiles!
+        if *verify_all {
+            *verify_all = false;
+            for w in 0..CPU_JIT_PAGE_WORDS {
+                let mut mask = code_pages[w] & !dirty_pages[w];
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let page_idx = (w << 6) | bit;
+                    let changed = match &self.pages[page_idx] {
+                        Some(page) => {
+                            let live = Self::hash_rdram_page_lines(rdram, page_idx, code_lines[page_idx]);
+                            live != page.lines_hash
+                        }
+                        None => true,
+                    };
+                    if changed {
+                        dirty_pages[w] |= 1u64 << bit;
+                    }
+                }
+            }
+        }
+
         let mut any = false;
         for w in 0..CPU_JIT_PAGE_WORDS {
             let mut mask = dirty_pages[w];
@@ -1889,6 +2006,9 @@ impl CpuJit {
                 mask &= mask - 1;
                 let page_idx = (w << 6) | bit;
                 if let Some(page) = &mut self.pages[page_idx] {
+                    self.orphaned_compiles += page.compiled_count as u64;
+                    page.compiled_count = 0;
+                    page.lines_hash = 0;
                     page.epoch = page.epoch.wrapping_add(1);
                     page.entries.fill(0);
                     page.compiled_mask = [0; 16];
@@ -1901,6 +2021,9 @@ impl CpuJit {
         }
         if any {
             self.l1.fill(L1Entry { pc: EMPTY_L1_PC, func: 0 });
+        }
+        if self.orphaned_compiles >= MAX_ORPHANED_COMPILES {
+            self.reclaim_code_cache(code_pages, code_lines, dirty_pages);
         }
     }
 
@@ -1928,6 +2051,8 @@ impl CpuJit {
             queued_mask: [0; 16],
             hits: Box::new([0; WORDS_PER_PAGE]),
             epoch: 0,
+            compiled_count: 0,
+            lines_hash: 0,
         });
 
         let func = page.entries[word_idx];
@@ -1957,13 +2082,13 @@ impl CpuJit {
                     };
                     let tx = &self.job_txs[self.rr_worker % self.job_txs.len()];
                     self.rr_worker = self.rr_worker.wrapping_add(1);
-                    let _ = tx.send(job);
+                    let _ = tx.send(WorkerMsg::Compile(job));
                 }
             }
             return 0;
         }
 
-        // Single-threaded synchronous compilation (default) with per-frame cap
+        // Single-threaded synchronous compilation fallback with per-frame cap
         if c < COMPILE_THRESHOLD {
             return 0;
         }
@@ -1986,11 +2111,15 @@ impl CpuJit {
             self.allow_tail_chain,
         );
         let page = self.pages[page_idx].as_mut().unwrap();
+        if page.entries[word_idx] == 0 {
+            page.compiled_count = page.compiled_count.saturating_add(1);
+        }
         page.entries[word_idx] = f;
         page.compiled_mask[word_idx >> 6] |= 1u64 << (word_idx & 63);
         code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
         code_lines[page_idx][0] |= lines_mask[0];
         code_lines[page_idx][1] |= lines_mask[1];
+        page.lines_hash = Self::hash_rdram_page_lines(rdram, page_idx, code_lines[page_idx]);
 
         let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
         self.l1[l1_idx].func = f;
@@ -1999,8 +2128,8 @@ impl CpuJit {
         self.stat_compiles += 1;
         if self.stats_enabled && self.stat_compiles % 500 == 0 {
             eprintln!(
-                "[CPU-JIT] compiles={} page_flushes={} flush_alls={} last_pc={:#x}",
-                self.stat_compiles, self.stat_flushes, self.stat_flush_alls, entry_pc
+                "[CPU-JIT] compiles={} page_flushes={} flush_alls={} reclaims={} last_pc={:#x}",
+                self.stat_compiles, self.stat_flushes, self.stat_flush_alls, self.stat_reclaims, entry_pc
             );
         }
         f
@@ -2049,12 +2178,18 @@ impl CpuJit {
             queued_mask: [0; 16],
             hits: Box::new([0; WORDS_PER_PAGE]),
             epoch: 0,
+            compiled_count: 0,
+            lines_hash: 0,
         });
+        if page.entries[word_idx] == 0 {
+            page.compiled_count = page.compiled_count.saturating_add(1);
+        }
         page.entries[word_idx] = f;
         page.compiled_mask[word_idx >> 6] |= 1u64 << (word_idx & 63);
         code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
         code_lines[page_idx][0] |= lines_mask[0];
         code_lines[page_idx][1] |= lines_mask[1];
+        page.lines_hash = Self::hash_rdram_page_lines(rdram, page_idx, code_lines[page_idx]);
         if allow_tail_chain {
             let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
             self.l1[l1_idx].func = f;
@@ -3858,10 +3993,12 @@ pub fn run(device: &mut device::Device) {
         if !ran_block {
             if device.jit.cpu_any_dirty {
                 jit.flush_dirty(
+                    &device.rdram.mem,
                     &mut device.jit.cpu_code_pages,
                     &mut device.jit.cpu_code_lines,
                     &mut device.jit.cpu_dirty_pages,
                     &mut device.jit.cpu_invalidate_all,
+                    &mut device.jit.cpu_verify_all,
                 );
                 device.jit.cpu_any_dirty = false;
             }
@@ -4113,10 +4250,12 @@ fn run_verified(device: &mut device::Device) {
     while device.cpu.running {
         if device.jit.cpu_any_dirty {
             jit.flush_dirty(
+                &device.rdram.mem,
                 &mut device.jit.cpu_code_pages,
                 &mut device.jit.cpu_code_lines,
                 &mut device.jit.cpu_dirty_pages,
                 &mut device.jit.cpu_invalidate_all,
+                &mut device.jit.cpu_verify_all,
             );
             device.jit.cpu_any_dirty = false;
         }

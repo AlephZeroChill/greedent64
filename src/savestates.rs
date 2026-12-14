@@ -270,7 +270,7 @@ pub fn load_savestate(device: &mut device::Device, rewind: bool, rewind_frame: O
     };
 
     if loaded {
-        device.jit.invalidate_all();
+        device.jit.on_state_loaded();
         if rollback {
             ui::audio::update_freq(device);
         } else {
