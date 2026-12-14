@@ -259,6 +259,10 @@ pub fn in_delay_slot_taken(device: &device::Device) -> bool {
 }
 
 pub fn run(device: &mut device::Device) {
+    if device.jit.cpu_enabled {
+        crate::jit::cpu::run(device);
+        return;
+    }
     device.cpu.running = true;
     while device.cpu.running {
         device.cpu.gpr[0] = 0; // gpr 0 is read only

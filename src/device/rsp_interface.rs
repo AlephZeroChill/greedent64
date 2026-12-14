@@ -140,6 +140,7 @@ pub fn write_mem(device: &mut device::Device, address: u64, value: u32, _mask: u
         // imem being updated
         device.rsp.cpu.instructions[(masked_address & 0xFFF) / 4] =
             device::rsp_cpu::decode_opcode(device, data);
+        device.jit.invalidate_rsp();
     }
 
     // SH/SB are broken: They overwrite the whole 32 bit, filling everything that isn't written with zeroes
@@ -160,6 +161,7 @@ fn do_dma(device: &mut device::Device, dma: RspDma) {
     if dma.dir == DmaDir::Read {
         // SP read DMA: DMEM/IMEM -> RDRAM
         ui::video::check_rdram_write(dram_addr, dram_length);
+        device.jit.invalidate_cpu_range(dram_addr, dram_length);
         let mut j = 0;
         while j < count {
             let mut i = 0;
@@ -213,6 +215,9 @@ fn do_dma(device: &mut device::Device, dma: RspDma) {
             }
             dram_addr += skip;
             j += 1;
+        }
+        if offset != 0 {
+            device.jit.invalidate_rsp();
         }
     }
     device.rsp.regs[SP_MEM_ADDR_REG] = (mem_addr & 0xfff) + (dma.memaddr & 0x1000);

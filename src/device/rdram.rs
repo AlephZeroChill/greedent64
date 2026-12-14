@@ -85,6 +85,7 @@ pub fn read_mem(
 
 pub fn write_mem(device: &mut device::Device, address: u64, value: u32, mask: u32) {
     let masked_address = address as usize & RDRAM_MASK;
+    device.jit.invalidate_cpu_page(masked_address as u64);
 
     ui::video::check_rdram_write(masked_address as u32, 4);
 
@@ -218,6 +219,6 @@ pub const fn rdram_calculate_cycles(length: u64) -> u64 {
     31 + (length / 3) // https://hcs64.com/dma.html, https://github.com/rasky/n64-systembench
 }
 
-const fn rdram_cycles_per_word(access_size: u64) -> u64 {
+pub const fn rdram_cycles_per_word(access_size: u64) -> u64 {
     rdram_calculate_cycles(access_size) / (access_size / 4)
 }

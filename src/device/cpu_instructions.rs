@@ -642,7 +642,8 @@ pub fn cache(device: &mut device::Device, opcode: u32) {
         0x00 => {
             //icache index invalidate (the ptag is replaced with the one of the address)
             device.memory.icache[icache_line].valid = false;
-            device.memory.icache[icache_line].tag = ptag
+            device.memory.icache[icache_line].tag = ptag;
+            device.jit.invalidate_cpu_page(phys_address)
         }
         0x04 => {
             //icache load tag
@@ -655,17 +656,20 @@ pub fn cache(device: &mut device::Device, opcode: u32) {
             device.memory.icache[icache_line].valid =
                 (device.cpu.cop0.regs[device::cop0::COP0_TAGLO_REG] & 0x80) >> 7 != 0;
             device.memory.icache[icache_line].tag =
-                ((device.cpu.cop0.regs[device::cop0::COP0_TAGLO_REG] & 0xFFFFF00) << 4) as u32
+                ((device.cpu.cop0.regs[device::cop0::COP0_TAGLO_REG] & 0xFFFFF00) << 4) as u32;
+            device.jit.invalidate_cpu_all()
         }
         0x10 => {
             //icache hit invalidate
             if device::cache::icache_hit(device, icache_line, phys_address) {
                 device.memory.icache[icache_line].valid = false
             }
+            device.jit.invalidate_cpu_page(phys_address)
         }
         0x14 => {
             //icache fill
-            device::cache::icache_fill(device, icache_line, phys_address)
+            device::cache::icache_fill(device, icache_line, phys_address);
+            device.jit.invalidate_cpu_page(phys_address)
         }
         0x18 => {
             //icache hit write back

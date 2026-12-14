@@ -96,6 +96,7 @@ fn dma_write(device: &mut device::Device) {
 
     // check RDP before PI writes to RDRAM
     ui::video::check_rdram_write(dram_addr, length);
+    device.jit.invalidate_cpu_range(dram_addr, length);
 
     let cycles = (handler.write)(device, cart_addr, dram_addr, length);
 

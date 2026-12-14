@@ -284,6 +284,8 @@ pub struct Device {
     pub vru: controller::vru::Vru,
     pub transferpaks: [controller::transferpak::TransferPak; 4],
     pub cheats: cheats::Cheats,
+    #[serde(skip)]
+    pub jit: crate::jit::JitState,
 }
 
 pub fn zero_m128i() -> __m128i {
@@ -571,6 +573,7 @@ impl Device {
                 boot: true,
                 enabled: false,
             },
+            jit: crate::jit::JitState::default(),
         })
     }
 }

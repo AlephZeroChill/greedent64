@@ -2,6 +2,7 @@
 
 mod cheats;
 mod device;
+mod jit;
 mod netplay;
 mod retroachievements;
 mod savestates;

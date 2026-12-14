@@ -126,6 +126,13 @@ pub fn in_delay_slot_taken(device: &device::Device) -> bool {
 }
 
 pub fn run(device: &mut device::Device) -> u64 {
+    if device.jit.rsp_enabled {
+        return crate::jit::rsp::run(device);
+    }
+    run_interpreter(device)
+}
+
+pub(crate) fn run_interpreter(device: &mut device::Device) -> u64 {
     device.rsp.cpu.broken = false;
     device.rsp.cpu.cycle_counter = 0;
     device.rsp.cpu.running = true;
