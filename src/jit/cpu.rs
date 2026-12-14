@@ -17,9 +17,10 @@ use std::thread::JoinHandle;
 const WORDS_PER_PAGE: usize = 1024;
 const MAX_SUPERBLOCK_BLOCKS: usize = 6;
 const MAX_BLOCK_INSNS: usize = 48;
-/// Async background compilation has zero main-thread stall; 16 warms up 1v1 & 4P rapidly
-/// while `EXIT_NEAR_EVENT`'s tail keeps one-shot mid-block PCs from flooding the queue.
-const COMPILE_THRESHOLD: u8 = 16;
+const COMPILE_THRESHOLD: u8 = 48;
+const ASYNC_COMPILE_THRESHOLD: u8 = 16;
+const CYCLES_PER_FRAME: u64 = 1_562_500;
+const MAX_COMPILES_PER_FRAME: u32 = 12;
 const L1_CACHE_SIZE: usize = 16384;
 const L1_CACHE_MASK: usize = L1_CACHE_SIZE - 1;
 const COP0_STATUS_WRITE_MASK: u64 = 0b11111111010101111111111111111111;
@@ -148,16 +149,19 @@ struct CpuCompiler {
 }
 
 pub struct CpuJit {
-    /// Holds the `extern "C"` -> `CallConv::Tail` trampoline (and serves as sync compiler in verify mode).
+    /// Holds the `extern "C"` -> `CallConv::Tail` trampoline and synchronous compiler.
     local_compiler: CpuCompiler,
     trampoline: CpuTrampolineFn,
-    /// Background `opt_level="speed"` compiler threads (each owns its own `JITModule`).
+    /// Background 2-tier compiler threads (opt-out via `GOPHER64_NO_ASYNC_JIT=1`).
     job_txs: Vec<mpsc::Sender<CompileJob>>,
     result_rx: Option<mpsc::Receiver<CompileResult>>,
     workers: Vec<JoinHandle<()>>,
     rr_worker: usize,
     active_epoch: Arc<AtomicU64>,
     epoch: u64,
+    allow_tail_chain: bool,
+    budget_window_start: u64,
+    budget_compiles: u32,
     l1: Box<[L1Entry; L1_CACHE_SIZE]>,
     pages: Vec<Option<CpuPage>>,
     stats_enabled: bool,
@@ -281,6 +285,15 @@ extern "C" fn cpu_helper_mem_slow(
             _ => unreachable!(),
         }
         device.cpu.gpr[0] = 0;
+        if device.cpu.branch_state.state == device::cpu::State::Exception {
+            device.cpu.branch_state.state = device::cpu::State::Step;
+            device::cop0::add_cycles(device, 1);
+            ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
+            ctx.pc = device.cpu.pc;
+            ctx.next_event = device.cpu.next_event_count;
+            ctx.exit_reason = EXIT_EXCEPTION;
+            return 1;
+        }
         ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
         if device.jit.cpu_any_dirty || ctx.cycles + 1 + remaining_cycles > ctx.next_event {
             ctx.cycles += 1;
@@ -734,12 +747,11 @@ fn discover_cpu_blocks(
     page_bytes: &[u8; 4096],
     _compiled_mask: &[u64; 16],
     entry_pc: u64,
-) -> (FxHashSet<u64>, bool) {
+) -> FxHashSet<u64> {
     let page_base = entry_pc & !0xFFF;
     let mut leaders = FxHashSet::default();
     let mut queue = VecDeque::new();
     let mut visited = [false; WORDS_PER_PAGE];
-    let mut uses_cop1 = false;
 
     leaders.insert(entry_pc);
     queue.push_back(entry_pc);
@@ -762,9 +774,6 @@ fn discover_cpu_blocks(
             count += 1;
 
             let op = read_page_word(page_bytes, pc);
-            if is_cop1_op(op) {
-                uses_cop1 = true;
-            }
             if is_block_exit_to_interp(op) {
                 break;
             }
@@ -775,9 +784,6 @@ fn discover_cpu_blocks(
                     break;
                 }
                 let ds_op = read_page_word(page_bytes, ds_pc);
-                if is_cop1_op(ds_op) {
-                    uses_cop1 = true;
-                }
                 if is_unsafe_delay_slot(ds_op) {
                     break;
                 }
@@ -815,7 +821,7 @@ fn discover_cpu_blocks(
         }
     }
 
-    (leaders, uses_cop1)
+    leaders
 }
 
 /// Record GPRs read and written by a single MIPS instruction (bitmask over regs 1..31).
@@ -919,16 +925,18 @@ fn scan_insn_gprs(op: u32, used: &mut u32, written: &mut u32) {
     }
 }
 
-/// Pre-scan all blocks in a superblock to compute `(used_gprs, written_gprs, has_loop)`.
+/// Pre-scan all blocks in a superblock to compute `(used_gprs, written_gprs, has_loop, uses_cop1)`.
+/// Mirrors `compile_superblock`'s exact iteration bounds so `uses_cop1` never misses an instruction.
 fn scan_superblock_gprs(
     page_bytes: &[u8; 4096],
     page_base: u64,
     sorted_leaders: &[u64],
     leaders: &FxHashSet<u64>,
-) -> (u32, u32, bool) {
+) -> (u32, u32, bool, bool) {
     let mut used = 0u32;
     let mut written = 0u32;
     let mut has_loop = false;
+    let mut uses_cop1 = false;
     for &start_pc in sorted_leaders {
         let mut pc = start_pc;
         let mut count = 0;
@@ -939,6 +947,9 @@ fn scan_superblock_gprs(
             let op = read_page_word(page_bytes, pc);
             if is_block_exit_to_interp(op) {
                 break;
+            }
+            if is_cop1_op(op) {
+                uses_cop1 = true;
             }
             scan_insn_gprs(op, &mut used, &mut written);
             if is_branch_or_jump(op) {
@@ -951,6 +962,9 @@ fn scan_superblock_gprs(
                 if (ds_pc & !0xFFF) == page_base {
                     let ds_op = read_page_word(page_bytes, ds_pc);
                     if !is_unsafe_delay_slot(ds_op) {
+                        if is_cop1_op(ds_op) {
+                            uses_cop1 = true;
+                        }
                         scan_insn_gprs(ds_op, &mut used, &mut written);
                     }
                 }
@@ -968,7 +982,7 @@ fn scan_superblock_gprs(
     written &= !1;
     // Guarantee every written GPR has an SSA variable initialized in prologue
     used |= written;
-    (used, written, has_loop)
+    (used, written, has_loop, uses_cop1)
 }
 
 /// Pre-scan a single basic block to compute its base cache-hit cycle slack (typically ~8-15 cycles).
@@ -1172,7 +1186,7 @@ impl CpuCompiler {
         allow_tail_chain: bool,
     ) -> (usize, [u64; 2]) {
         let page_base = entry_pc & !0xFFF;
-        let (leaders, uses_cop1) = discover_cpu_blocks(page_bytes, compiled_mask, entry_pc);
+        let leaders = discover_cpu_blocks(page_bytes, compiled_mask, entry_pc);
         let mut lines_mask = [0u64; 2];
         let ptr_ty = self.module.target_config().pointer_type();
 
@@ -1202,7 +1216,7 @@ impl CpuCompiler {
 
         let mut sorted_leaders: Vec<u64> = leaders.iter().copied().collect();
         sorted_leaders.sort_unstable();
-        let (used_gprs, written_gprs, has_loop) =
+        let (used_gprs, written_gprs, has_loop, uses_cop1) =
             scan_superblock_gprs(page_bytes, page_base, &sorted_leaders, &leaders);
         // Only promote GPRs to cross-block SSA variables for tight loops that fit in host
         // registers without spilling (<=7 GPRs); wide/branching blocks use lazy per-block
@@ -1575,7 +1589,7 @@ impl CpuCompiler {
                                 if ds_needs_icache {
                                     emit_icache_check(&mut fb, &h, &regs, &mut cyc, ds_pc, 0);
                                 }
-                                if op_can_slow_mem(ds_op) {
+                                if op_can_exit_in_ds(ds_op) {
                                     regs.flush_boundary(&mut fb, &h);
                                     cyc.flush_to_var(&mut fb, &h);
                                     let taken_blk = fb.create_block();
@@ -1689,13 +1703,15 @@ impl CpuJit {
     #[cold]
     #[inline(never)]
     pub fn new(sync_only: bool) -> Self {
-        let mut local_compiler = CpuCompiler::new(if sync_only { "speed" } else { "none" }, false);
+        let use_async = !sync_only && std::env::var_os("GOPHER64_NO_ASYNC_JIT").is_none();
+        let allow_tail_chain = !sync_only && std::env::var_os("GOPHER64_NO_TAIL_CHAIN").is_none();
+        let mut local_compiler = CpuCompiler::new("none", false);
         let trampoline = local_compiler.compile_trampoline();
 
         let active_epoch = Arc::new(AtomicU64::new(0));
         let mut job_txs = Vec::new();
         let mut workers = Vec::new();
-        let result_rx = if sync_only {
+        let result_rx = if !use_async {
             None
         } else {
             let (res_tx, res_rx) = mpsc::channel::<CompileResult>();
@@ -1707,12 +1723,10 @@ impl CpuJit {
                 let (job_tx, job_rx) = mpsc::channel::<CompileJob>();
                 let r_tx = res_tx.clone();
                 let epoch_ref = Arc::clone(&active_epoch);
+                let tail_flag = allow_tail_chain;
                 let handle = std::thread::Builder::new()
                     .name(format!("gopher64-jit-{idx}"))
                     .spawn(move || {
-                        // Two-tier per-worker compiler:
-                        // - Non-loop blocks: `opt_level="none"` + Ion (~0.3 ms/block, instant warmup!)
-                        // - Loop superblocks (`has_loop`): `opt_level="speed"` + Ion (GVN/CSE/LICM on hot loops!)
                         let mut fast_compiler = CpuCompiler::new("none", false);
                         let mut opt_compiler = CpuCompiler::new("speed", false);
                         while let Ok(job) = job_rx.recv() {
@@ -1720,17 +1734,17 @@ impl CpuJit {
                                 continue;
                             }
                             let page_base = job.entry_pc & !0xFFF;
-                            let (leaders, _) = discover_cpu_blocks(&job.page_bytes, &job.compiled_mask, job.entry_pc);
+                            let leaders = discover_cpu_blocks(&job.page_bytes, &job.compiled_mask, job.entry_pc);
                             let mut sorted_leaders: Vec<u64> = leaders.iter().copied().collect();
                             sorted_leaders.sort_unstable();
-                            let (_, _, has_loop) = scan_superblock_gprs(&job.page_bytes, page_base, &sorted_leaders, &leaders);
+                            let (_, _, has_loop, _) = scan_superblock_gprs(&job.page_bytes, page_base, &sorted_leaders, &leaders);
                             let compiler = if has_loop { &mut opt_compiler } else { &mut fast_compiler };
                             let (func, lines_mask) = compiler.compile_superblock(
                                 &job.page_bytes,
                                 &job.compiled_mask,
                                 job.entry_pc,
                                 job.fr_mode,
-                                true,
+                                tail_flag,
                             );
                             let lines_hash = hash_page_lines(&job.page_bytes[..], lines_mask);
                             if r_tx
@@ -1767,6 +1781,9 @@ impl CpuJit {
             rr_worker: 0,
             active_epoch,
             epoch: 0,
+            allow_tail_chain,
+            budget_window_start: 0,
+            budget_compiles: 0,
             l1: Box::new([L1Entry { pc: EMPTY_L1_PC, func: 0 }; L1_CACHE_SIZE]),
             pages,
             stats_enabled: std::env::var_os("GOPHER64_JIT_STATS").is_some(),
@@ -1887,8 +1904,8 @@ impl CpuJit {
         }
     }
 
-    /// Look up a compiled block or queue it asynchronously for background `opt_level="speed"` compilation.
-    /// NEVER blocks the emulation thread!
+    /// Look up a compiled block or queue it asynchronously for background 2-tier compilation
+    /// (falls back to capped synchronous compilation when `GOPHER64_NO_ASYNC_JIT=1`).
     #[inline(always)]
     fn lookup_or_queue(
         &mut self,
@@ -1897,6 +1914,7 @@ impl CpuJit {
         code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
         entry_pc: u64,
         fr_mode: bool,
+        cur_cycles: u64,
     ) -> usize {
         self.drain_results(rdram, code_pages, code_lines);
 
@@ -1922,25 +1940,70 @@ impl CpuJit {
 
         let c = page.hits[word_idx].saturating_add(1);
         page.hits[word_idx] = c;
-        if c >= COMPILE_THRESHOLD {
-            let qword = word_idx >> 6;
-            let qbit = 1u64 << (word_idx & 63);
-            if (page.queued_mask[qword] & qbit) == 0 && !self.job_txs.is_empty() {
-                page.queued_mask[qword] |= qbit;
-                let job = CompileJob {
-                    entry_pc,
-                    fr_mode,
-                    epoch: self.epoch,
-                    page_epoch: page.epoch,
-                    page_bytes: copy_page_bytes(rdram, page_idx),
-                    compiled_mask: page.compiled_mask,
-                };
-                let tx = &self.job_txs[self.rr_worker % self.job_txs.len()];
-                self.rr_worker = self.rr_worker.wrapping_add(1);
-                let _ = tx.send(job);
+
+        if !self.job_txs.is_empty() {
+            if c >= ASYNC_COMPILE_THRESHOLD {
+                let qword = word_idx >> 6;
+                let qbit = 1u64 << (word_idx & 63);
+                if (page.queued_mask[qword] & qbit) == 0 {
+                    page.queued_mask[qword] |= qbit;
+                    let job = CompileJob {
+                        entry_pc,
+                        fr_mode,
+                        epoch: self.epoch,
+                        page_epoch: page.epoch,
+                        page_bytes: copy_page_bytes(rdram, page_idx),
+                        compiled_mask: page.compiled_mask,
+                    };
+                    let tx = &self.job_txs[self.rr_worker % self.job_txs.len()];
+                    self.rr_worker = self.rr_worker.wrapping_add(1);
+                    let _ = tx.send(job);
+                }
             }
+            return 0;
         }
-        0
+
+        // Single-threaded synchronous compilation (default) with per-frame cap
+        if c < COMPILE_THRESHOLD {
+            return 0;
+        }
+        if cur_cycles.saturating_sub(self.budget_window_start) >= CYCLES_PER_FRAME {
+            self.budget_window_start = cur_cycles;
+            self.budget_compiles = 0;
+        }
+        if self.budget_compiles >= MAX_COMPILES_PER_FRAME {
+            return 0;
+        }
+        self.budget_compiles += 1;
+
+        let compiled_mask = page.compiled_mask;
+        let page_bytes = copy_page_bytes(rdram, page_idx);
+        let (f, lines_mask) = self.local_compiler.compile_superblock(
+            &page_bytes,
+            &compiled_mask,
+            entry_pc,
+            fr_mode,
+            self.allow_tail_chain,
+        );
+        let page = self.pages[page_idx].as_mut().unwrap();
+        page.entries[word_idx] = f;
+        page.compiled_mask[word_idx >> 6] |= 1u64 << (word_idx & 63);
+        code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
+        code_lines[page_idx][0] |= lines_mask[0];
+        code_lines[page_idx][1] |= lines_mask[1];
+
+        let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
+        self.l1[l1_idx].func = f;
+        self.l1[l1_idx].pc = entry_pc;
+
+        self.stat_compiles += 1;
+        if self.stats_enabled && self.stat_compiles % 500 == 0 {
+            eprintln!(
+                "[CPU-JIT] compiles={} page_flushes={} flush_alls={} last_pc={:#x}",
+                self.stat_compiles, self.stat_flushes, self.stat_flush_alls, entry_pc
+            );
+        }
+        f
     }
 
     /// Synchronous compile for lockstep differential verification (`GOPHER64_VERIFY_CPU_JIT=1`).
@@ -1951,6 +2014,7 @@ impl CpuJit {
         code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
         entry_pc: u64,
         fr_mode: bool,
+        allow_tail_chain: bool,
     ) -> usize {
         let phys = entry_pc & 0x1FFF_FFFF;
         let page_idx = (phys >> 12) as usize;
@@ -1959,6 +2023,11 @@ impl CpuJit {
         if let Some(page) = &self.pages[page_idx] {
             let f = page.entries[word_idx];
             if f != 0 {
+                if allow_tail_chain {
+                    let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
+                    self.l1[l1_idx].func = f;
+                    self.l1[l1_idx].pc = entry_pc;
+                }
                 return f;
             }
         }
@@ -1972,7 +2041,7 @@ impl CpuJit {
             &compiled_mask,
             entry_pc,
             fr_mode,
-            false,
+            allow_tail_chain,
         );
         let page = self.pages[page_idx].get_or_insert_with(|| CpuPage {
             entries: Box::new([0; WORDS_PER_PAGE]),
@@ -1986,12 +2055,45 @@ impl CpuJit {
         code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
         code_lines[page_idx][0] |= lines_mask[0];
         code_lines[page_idx][1] |= lines_mask[1];
+        if allow_tail_chain {
+            let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
+            self.l1[l1_idx].func = f;
+            self.l1[l1_idx].pc = entry_pc;
+        }
         f
     }
 }
 
-fn op_can_slow_mem(op: u32) -> bool {
-    matches!(op >> 26, 32 | 33 | 35 | 36 | 37 | 39 | 40 | 41 | 43 | 49 | 57)
+/// True iff `op` is emitted purely inline with zero possibility of early block exit or exception
+/// (no DCache/MMIO slow path, no `emit_exec_helper`). Any delay-slot op where this is false MUST
+/// split on the branch condition so `ds_tag`, `ds_target`, and `after_pc` are exact!
+fn op_is_pure_inline(op: u32) -> bool {
+    if op == 0 {
+        return true;
+    }
+    match op >> 26 {
+        0 => matches!(
+            op & 0x3F,
+            0 | 2 | 3 | 4 | 6 | 7 | 15..=20 | 22..=31 | 33 | 35..=39 | 42 | 43 | 45 | 47 | 56 | 58 | 59 | 60 | 62 | 63
+        ),
+        9..=15 | 25 => true,
+        17 => {
+            let fmt = (op >> 21) & 0x1F;
+            let funct = op & 0x3F;
+            match fmt {
+                0 | 1 | 4 | 5 => true,
+                16 => matches!(funct, 0..=7 | 33 | 48..=63),
+                17 => matches!(funct, 0..=7 | 32 | 48..=63),
+                20 | 21 => matches!(funct, 32 | 33),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn op_can_exit_in_ds(op: u32) -> bool {
+    !op_is_pure_inline(op)
 }
 
 // ============================================================================
@@ -2814,6 +2916,10 @@ fn emit_exec_helper(
     ds_target: Value,
     after_pc: Option<u64>,
 ) {
+    debug_assert!(
+        after_pc.is_some() || ds_tag != DS_NONE,
+        "emit_exec_helper requires valid after_pc or branch delay-slot ds_target"
+    );
     let trusted = MemFlagsData::new().with_notrap();
     regs.flush_all(fb, h);
     cyc.flush_to_ctx(fb, h);
@@ -3786,6 +3892,7 @@ pub fn run(device: &mut device::Device) {
                 &mut device.jit.cpu_code_lines,
                 pc,
                 fr_mode,
+                ctx.cycles,
             );
             if func == 0 {
                 // Cold or compiling in background: interpret 1 basic block (zero stall!)
@@ -3997,6 +4104,7 @@ fn run_verified(device: &mut device::Device) {
         .unwrap_or_else(|| Box::new(CpuJit::new(true)));
 
     device.cpu.running = true;
+    let verify_tail = std::env::var_os("GOPHER64_VERIFY_TAIL").is_some();
     let rdram_limit = device.rdram.mem.len() as u64;
     let trampoline = jit.trampoline;
     let mut verified_blocks: u64 = 0;
@@ -4033,6 +4141,7 @@ fn run_verified(device: &mut device::Device) {
             &mut device.jit.cpu_code_lines,
             pc,
             fr_mode,
+            verify_tail,
         );
 
         let pre_gpr = device.cpu.gpr;
@@ -4106,12 +4215,13 @@ fn run_verified(device: &mut device::Device) {
             }
 
             let mut guard = 0u32;
-            while device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] < jit_count && guard < 100_000
+            while device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] < jit_count
+                && guard < 10_000_000
             {
                 step_cpu_interpreter_one(device);
                 guard += 1;
             }
-            while device.cpu.branch_state.state != device::cpu::State::Step && guard < 100_000 {
+            while device.cpu.branch_state.state != device::cpu::State::Step && guard < 10_000_000 {
                 step_cpu_interpreter_one(device);
                 guard += 1;
             }
