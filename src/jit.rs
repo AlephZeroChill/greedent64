@@ -21,9 +21,9 @@ pub struct JitState {
     pub(crate) rsp_dirty: bool,
     pub(crate) rsp: Option<Box<rsp::RspJit>>,
     pub(crate) cpu_code_pages: [u64; CPU_JIT_PAGE_WORDS],
-    /// Per-page 32-byte-line code bitmap (128 lines per 4 KiB page -> [u64; 2])
-    /// so data writes in mixed code+data 4 KiB pages do not thrash compiled code.
-    pub(crate) cpu_code_lines: Box<[[u64; 2]; CPU_JIT_PAGES]>,
+    /// Per-page 4-byte-word compiled instruction bitmap (1024 words per 4 KiB page -> [u64; 16])
+    /// so data writes in mixed code+data pages or cache lines never thrash compiled code.
+    pub(crate) cpu_code_words: Box<[[u64; 16]; CPU_JIT_PAGES]>,
     pub(crate) cpu_dirty_pages: [u64; CPU_JIT_PAGE_WORDS],
     pub(crate) cpu_any_dirty: bool,
     pub(crate) cpu_invalidate_all: bool,
@@ -41,7 +41,7 @@ impl Clone for JitState {
             rsp_dirty: true,
             rsp: None,
             cpu_code_pages: [0; CPU_JIT_PAGE_WORDS],
-            cpu_code_lines: Box::new([[0; 2]; CPU_JIT_PAGES]),
+            cpu_code_words: Box::new([[0; 16]; CPU_JIT_PAGES]),
             cpu_dirty_pages: [0; CPU_JIT_PAGE_WORDS],
             cpu_any_dirty: false,
             cpu_invalidate_all: true,
@@ -66,7 +66,7 @@ impl Default for JitState {
             rsp_dirty: true,
             rsp: None,
             cpu_code_pages: [0; CPU_JIT_PAGE_WORDS],
-            cpu_code_lines: Box::new([[0; 2]; CPU_JIT_PAGES]),
+            cpu_code_words: Box::new([[0; 16]; CPU_JIT_PAGES]),
             cpu_dirty_pages: [0; CPU_JIT_PAGE_WORDS],
             cpu_any_dirty: false,
             cpu_invalidate_all: false,
@@ -85,7 +85,64 @@ impl JitState {
         }
     }
 
-    /// Invalidate compiled CPU code if the specific 32-byte line at `phys_addr` contains code.
+    /// Invalidate compiled CPU code if the specific 4-byte word at `phys_addr` is compiled code.
+    #[inline(always)]
+    pub fn invalidate_cpu_word(&mut self, phys_addr: u64) {
+        let page = (phys_addr >> 12) as usize;
+        if page < CPU_JIT_PAGES {
+            let word = page >> 6;
+            let bit = 1u64 << (page & 63);
+            if (self.cpu_code_pages[word] & bit) != 0 {
+                let wi = ((phys_addr >> 2) & 0x3FF) as usize;
+                if (self.cpu_code_words[page][wi >> 6] & (1u64 << (wi & 63))) != 0 {
+                    self.cpu_dirty_pages[word] |= bit;
+                    self.cpu_any_dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Invalidate compiled CPU code on a 16-byte DCache writeback ONLY if at least one compiled
+    /// instruction word within the 4 written words actually changed value in RDRAM.
+    #[inline(always)]
+    pub fn invalidate_cpu_dcache_line(
+        &mut self,
+        phys_addr: u64,
+        rdram: &[u8],
+        new_words: &[u32; 4],
+    ) {
+        let page = (phys_addr >> 12) as usize;
+        if page < CPU_JIT_PAGES {
+            let word = page >> 6;
+            let bit = 1u64 << (page & 63);
+            if (self.cpu_code_pages[word] & bit) != 0 {
+                let wi = ((phys_addr >> 2) & 0x3FC) as usize;
+                let mask = self.cpu_code_words[page][wi >> 6] & (0xFu64 << (wi & 63));
+                if mask != 0 {
+                    let base = (phys_addr as usize) & !0xF;
+                    if base + 16 <= rdram.len() {
+                        let shift = wi & 63;
+                        for i in 0..4 {
+                            if (mask & (1u64 << (shift + i))) != 0 {
+                                let off = base + i * 4;
+                                let old = u32::from_ne_bytes(rdram[off..off + 4].try_into().unwrap());
+                                if old != new_words[i] {
+                                    self.cpu_dirty_pages[word] |= bit;
+                                    self.cpu_any_dirty = true;
+                                    return;
+                                }
+                            }
+                        }
+                    } else {
+                        self.cpu_dirty_pages[word] |= bit;
+                        self.cpu_any_dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Invalidate compiled CPU code if any word in the 32-byte I-Cache line at `phys_addr` is code.
     #[inline(always)]
     pub fn invalidate_cpu_line(&mut self, phys_addr: u64) {
         let page = (phys_addr >> 12) as usize;
@@ -93,8 +150,8 @@ impl JitState {
             let word = page >> 6;
             let bit = 1u64 << (page & 63);
             if (self.cpu_code_pages[word] & bit) != 0 {
-                let line = ((phys_addr >> 5) & 0x7F) as usize;
-                if (self.cpu_code_lines[page][line >> 6] & (1u64 << (line & 63))) != 0 {
+                let wi = ((phys_addr >> 2) & 0x3F8) as usize;
+                if (self.cpu_code_words[page][wi >> 6] & (0xFFu64 << (wi & 63))) != 0 {
                     self.cpu_dirty_pages[word] |= bit;
                     self.cpu_any_dirty = true;
                 }
@@ -125,23 +182,19 @@ impl JitState {
             let page_start = (page as u32) << 12;
             let lo = phys_addr.max(page_start);
             let hi = end_addr.min(page_start + 0xFFF);
-            let l0 = ((lo >> 5) & 0x7F) as usize;
-            let l1 = ((hi >> 5) & 0x7F) as usize;
-            let lines = self.cpu_code_lines[page];
+            let w0 = ((lo >> 2) & 0x3FF) as usize;
+            let w1 = ((hi >> 2) & 0x3FF) as usize;
+            let words = &self.cpu_code_words[page];
+            let c0 = w0 >> 6;
+            let c1 = w1 >> 6;
             let mut hit = false;
-            if l0 < 64 {
-                let hi0 = l1.min(63);
-                let m0 = (u64::MAX >> (63 - (hi0 - l0))) << l0;
-                if (lines[0] & m0) != 0 {
+            for c in c0..=c1 {
+                let lo_b = if c == c0 { w0 & 63 } else { 0 };
+                let hi_b = if c == c1 { w1 & 63 } else { 63 };
+                let m = (u64::MAX >> (63 - (hi_b - lo_b))) << lo_b;
+                if (words[c] & m) != 0 {
                     hit = true;
-                }
-            }
-            if !hit && l1 >= 64 {
-                let lo1 = l0.saturating_sub(64);
-                let hi1 = l1 - 64;
-                let m1 = (u64::MAX >> (63 - (hi1 - lo1))) << lo1;
-                if (lines[1] & m1) != 0 {
-                    hit = true;
+                    break;
                 }
             }
             if hit {

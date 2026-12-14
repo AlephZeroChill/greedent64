@@ -120,7 +120,11 @@ pub fn dcache_writeback(device: &mut device::Device, line_index: usize) {
         && device.mi.regs[device::mi::MI_INIT_MODE_REG] & device::mi::MI_INIT_MODE == 0
     {
         let masked = cache_address as usize & device::rdram::RDRAM_MASK;
-        device.jit.invalidate_cpu_page(masked as u64);
+        device.jit.invalidate_cpu_dcache_line(
+            masked as u64,
+            &device.rdram.mem,
+            &device.memory.dcache[line_index].words,
+        );
         crate::ui::video::check_rdram_write(masked as u32, 16);
         if masked + 16 <= device.rdram.mem.len() {
             for i in 0..4 {

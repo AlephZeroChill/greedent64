@@ -15,16 +15,18 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
 const WORDS_PER_PAGE: usize = 1024;
-const MAX_SUPERBLOCK_BLOCKS: usize = 6;
-const MAX_BLOCK_INSNS: usize = 48;
+const MAX_SUPERBLOCK_BLOCKS: usize = 4;
+const MAX_BLOCK_INSNS: usize = 40;
 const COMPILE_THRESHOLD: u8 = 48;
-const ASYNC_COMPILE_THRESHOLD: u8 = 16;
+const ASYNC_COMPILE_THRESHOLD: u8 = 64;
 const CYCLES_PER_FRAME: u64 = 1_562_500;
 const MAX_COMPILES_PER_FRAME: u32 = 12;
 /// Reclaim executable JITModule mmap memory once this many orphaned compiled blocks accumulate
 /// across flushes/overlay reloads so long sessions stay strictly memory-bounded.
 const MAX_ORPHANED_COMPILES: u64 = 48_000;
-const L1_CACHE_SIZE: usize = 16384;
+/// 131072 direct-mapped entries (512 KiB guest PC span) eliminates L1 wraparound collisions
+/// across large 4P / Smash Remix Expansion Pak code footprints (`0x8000_0000..0x8055_0000`).
+const L1_CACHE_SIZE: usize = 131072;
 const L1_CACHE_MASK: usize = L1_CACHE_SIZE - 1;
 const COP0_STATUS_WRITE_MASK: u64 = 0b11111111010101111111111111111111;
 
@@ -84,12 +86,15 @@ struct CpuPage {
     entries: Box<[usize; WORDS_PER_PAGE]>,
     compiled_mask: [u64; 16],
     queued_mask: [u64; 16],
+    /// Exact 4-byte MIPS instruction words decoded across all compiled blocks on this page.
+    /// Allows skipping false-positive page flushes when mutable data shares a 32-byte line.
+    code_words: [u64; 16],
     hits: Box<[u8; WORDS_PER_PAGE]>,
     epoch: u32,
     compiled_count: u16,
-    /// FNV-1a hash of all 32-byte lines marked in `code_lines[page_idx]` when last installed.
-    /// Checked on savestate/rollback loads so unchanged code pages incur zero recompiles.
-    lines_hash: u64,
+    flush_count: u16,
+    /// FNV-1a hash of every 4-byte word in `code_words` when last installed.
+    words_hash: u64,
 }
 
 struct CompileJob {
@@ -111,30 +116,27 @@ struct CompileResult {
     epoch: u64,
     page_epoch: u32,
     func: usize,
-    lines_mask: [u64; 2],
-    /// 64-bit FNV-1a hash of every 32-byte line in `lines_mask` at compile time.
+    words_mask: [u64; 16],
+    /// 64-bit FNV-1a hash of every 4-byte instruction word in `words_mask` at compile time.
     /// Verified against live RDRAM in `drain_results` before installation so an overlay
     /// load/DMA while a background job is in flight can NEVER install stale machine code!
-    lines_hash: u64,
+    words_hash: u64,
 }
 
-/// Fast 64-bit FNV-1a hash of the 32-byte lines selected by `lines_mask` inside a 4 KiB page.
+/// Fast 64-bit FNV-1a hash of the exact 4-byte words selected by `words_mask` inside a 4 KiB page.
 #[inline]
-fn hash_page_lines(page_slice: &[u8], lines_mask: [u64; 2]) -> u64 {
+fn hash_page_words(page_slice: &[u8], words_mask: &[u64; 16]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for half in 0..2 {
-        let mut mask = lines_mask[half];
+    for chunk in 0..16 {
+        let mut mask = words_mask[chunk];
         while mask != 0 {
             let bit = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let line = half * 64 + bit;
-            let base = line * 32;
-            if base + 32 <= page_slice.len() {
-                for off in (base..base + 32).step_by(8) {
-                    let w = u64::from_ne_bytes(page_slice[off..off + 8].try_into().unwrap());
-                    h ^= w;
-                    h = h.wrapping_mul(0x0100_0000_01b3);
-                }
+            let off = ((chunk << 6) | bit) << 2;
+            if off + 4 <= page_slice.len() {
+                let w = u32::from_ne_bytes(page_slice[off..off + 4].try_into().unwrap()) as u64;
+                h ^= w;
+                h = h.wrapping_mul(0x0100_0000_01b3);
             }
         }
     }
@@ -191,6 +193,7 @@ pub struct CpuJit {
     stats_enabled: bool,
     stat_compiles: u64,
     stat_flushes: u64,
+    stat_false_dirty: u64,
     stat_flush_alls: u64,
     stat_reclaims: u64,
 }
@@ -330,6 +333,8 @@ extern "C" fn cpu_helper_mem_slow(
             ctx.pc = if after_pc != 0 { after_pc } else { ds_target };
             ctx.exit_reason = if ctx.cycles > ctx.next_event {
                 EXIT_EVENT
+            } else if !device.jit.cpu_any_dirty {
+                EXIT_NEAR_EVENT
             } else {
                 EXIT_CONTINUE
             };
@@ -390,6 +395,8 @@ extern "C" fn cpu_helper_mem_slow(
         ctx.pc = if after_pc != 0 { after_pc } else { ds_target };
         ctx.exit_reason = if ctx.cycles > ctx.next_event {
             EXIT_EVENT
+        } else if !device.jit.cpu_any_dirty && ctx.cycles + remaining_cycles > ctx.next_event {
+            EXIT_NEAR_EVENT
         } else {
             EXIT_CONTINUE
         };
@@ -1214,10 +1221,10 @@ impl CpuCompiler {
         entry_pc: u64,
         fr_mode: bool,
         allow_tail_chain: bool,
-    ) -> (usize, [u64; 2]) {
+    ) -> (usize, [u64; 16]) {
         let page_base = entry_pc & !0xFFF;
         let leaders = discover_cpu_blocks(page_bytes, compiled_mask, entry_pc);
-        let mut lines_mask = [0u64; 2];
+        let mut words_mask = [0u64; 16];
         let ptr_ty = self.module.target_config().pointer_type();
 
         self.ctx.clear();
@@ -1362,11 +1369,11 @@ impl CpuCompiler {
             let blk = pc_blocks[&start_pc];
             fb.switch_to_block(blk);
             regs.begin_block();
-            // Always record every leader's 32-byte line in `lines_mask` (even for immediate
+            // Always record every leader's word in `words_mask` (even for immediate
             // interp-exit stubs like `CACHE` or unsafe delay slots) so overlay overwrites
             // are always tracked!
-            let start_pline = ((start_pc >> 5) & 0x7F) as usize;
-            lines_mask[start_pline >> 6] |= 1u64 << (start_pline & 63);
+            let start_wi = ((start_pc & 0xFFF) >> 2) as usize;
+            words_mask[start_wi >> 6] |= 1u64 << (start_wi & 63);
 
             // Check cycle slack once per basic block -> guarantees 100% cycle-exact event timing
             // with ZERO per-instruction event checks!
@@ -1398,6 +1405,8 @@ impl CpuCompiler {
                 }
 
                 let op = read_page_word(page_bytes, pc);
+                let wi = ((pc & 0xFFF) >> 2) as usize;
+                words_mask[wi >> 6] |= 1u64 << (wi & 63);
 
                 if is_block_exit_to_interp(op) {
                     regs.flush_all(&mut fb, &h);
@@ -1409,8 +1418,6 @@ impl CpuCompiler {
                 // Emit inline ICache line tag check whenever we enter a new 32-byte line
                 let iline = pc >> 5;
                 if iline != last_iline {
-                    let pline = ((pc >> 5) & 0x7F) as usize;
-                    lines_mask[pline >> 6] |= 1u64 << (pline & 63);
                     emit_icache_check(&mut fb, &h, &regs, &mut cyc, pc, slack as u32);
                     last_iline = iline;
                 }
@@ -1424,6 +1431,8 @@ impl CpuCompiler {
                         break;
                     }
                     let ds_op = read_page_word(page_bytes, ds_pc);
+                    let dwi = ((ds_pc & 0xFFF) >> 2) as usize;
+                    words_mask[dwi >> 6] |= 1u64 << (dwi & 63);
                     if is_unsafe_delay_slot(ds_op) {
                         regs.flush_all(&mut fb, &h);
                         cyc.flush_to_var(&mut fb, &h);
@@ -1445,10 +1454,6 @@ impl CpuCompiler {
 
                     let fall_pc = pc.wrapping_add(8);
                     let ds_needs_icache = (ds_pc >> 5) != last_iline;
-                    if ds_needs_icache {
-                        let pline = ((ds_pc >> 5) & 0x7F) as usize;
-                        lines_mask[pline >> 6] |= 1u64 << (pline & 63);
-                    }
 
                     if is_branch_likely(op) {
                         // Branch-likely: if NOT taken, discard delay slot (0 extra cycles, jump to fall_pc)!
@@ -1721,7 +1726,7 @@ impl CpuCompiler {
             .expect("finalize CPU JIT");
 
         let code_ptr = self.module.get_finalized_function(func_id) as usize;
-        (code_ptr, lines_mask)
+        (code_ptr, words_mask)
     }
 }
 
@@ -1758,12 +1763,12 @@ impl CpuJit {
                 let handle = std::thread::Builder::new()
                     .name(format!("gopher64-jit-{idx}"))
                     .spawn(move || {
-                        let mut fast_compiler = CpuCompiler::new("none", false);
+                        let mut size_compiler = CpuCompiler::new("speed_and_size", false);
                         let mut opt_compiler = CpuCompiler::new("speed", false);
                         while let Ok(msg) = job_rx.recv() {
                             match msg {
                                 WorkerMsg::Reset(ack) => {
-                                    fast_compiler = CpuCompiler::new("none", false);
+                                    size_compiler = CpuCompiler::new("speed_and_size", false);
                                     opt_compiler = CpuCompiler::new("speed", false);
                                     let _ = ack.send(());
                                 }
@@ -1776,23 +1781,23 @@ impl CpuJit {
                                     let mut sorted_leaders: Vec<u64> = leaders.iter().copied().collect();
                                     sorted_leaders.sort_unstable();
                                     let (_, _, has_loop, _) = scan_superblock_gprs(&job.page_bytes, page_base, &sorted_leaders, &leaders);
-                                    let compiler = if has_loop { &mut opt_compiler } else { &mut fast_compiler };
-                                    let (func, lines_mask) = compiler.compile_superblock(
+                                    let compiler = if has_loop { &mut opt_compiler } else { &mut size_compiler };
+                                    let (func, words_mask) = compiler.compile_superblock(
                                         &job.page_bytes,
                                         &job.compiled_mask,
                                         job.entry_pc,
                                         job.fr_mode,
                                         tail_flag,
                                     );
-                                    let lines_hash = hash_page_lines(&job.page_bytes[..], lines_mask);
+                                    let words_hash = hash_page_words(&job.page_bytes[..], &words_mask);
                                     if r_tx
                                         .send(CompileResult {
                                             entry_pc: job.entry_pc,
                                             epoch: job.epoch,
                                             page_epoch: job.page_epoch,
                                             func,
-                                            lines_mask,
-                                            lines_hash,
+                                            words_mask,
+                                            words_hash,
                                         })
                                         .is_err()
                                     {
@@ -1831,50 +1836,50 @@ impl CpuJit {
             stats_enabled: std::env::var_os("GOPHER64_JIT_STATS").is_some(),
             stat_compiles: 0,
             stat_flushes: 0,
+            stat_false_dirty: 0,
             stat_flush_alls: 0,
             stat_reclaims: 0,
         }
     }
 
     #[inline]
-    fn hash_rdram_page_lines(rdram: &[u8], page_idx: usize, lines_mask: [u64; 2]) -> u64 {
+    fn hash_rdram_page_words(rdram: &[u8], page_idx: usize, words_mask: &[u64; 16]) -> u64 {
         let base = page_idx << 12;
         if base + 4096 <= rdram.len() {
-            hash_page_lines(&rdram[base..base + 4096], lines_mask)
+            hash_page_words(&rdram[base..base + 4096], words_mask)
         } else if base < rdram.len() {
-            hash_page_lines(&rdram[base..], lines_mask)
+            hash_page_words(&rdram[base..], words_mask)
         } else {
             0
         }
     }
 
+    /// Returns true iff every compiled 4-byte instruction word in `words_mask` is coherent
+    /// between `icache` and `rdram` (ignoring mutable data words that share a 32-byte line).
     #[inline]
-    fn icache_lines_coherent(
+    fn icache_words_coherent(
         icache: &[device::cache::ICache; 512],
         rdram: &[u8],
         page_idx: usize,
-        lines_mask: [u64; 2],
+        words_mask: &[u64; 16],
     ) -> bool {
         let page_phys = (page_idx as u64) << 12;
         let page_tag = (page_phys & !0xFFF) as u32;
-        for half in 0..2 {
-            let mut m = lines_mask[half];
+        for chunk in 0..16 {
+            let mut m = words_mask[chunk];
             while m != 0 {
                 let bit = m.trailing_zeros() as usize;
                 m &= m - 1;
-                let line_in_page = (half << 6) | bit;
-                let phys_line = page_phys | ((line_in_page as u64) << 5);
-                let ic_idx = ((phys_line >> 5) & 0x1FF) as usize;
+                let wi = (chunk << 6) | bit;
+                let phys_addr = page_phys | ((wi as u64) << 2);
+                let ic_idx = ((phys_addr >> 5) & 0x1FF) as usize;
                 let entry = &icache[ic_idx];
                 if entry.valid && (entry.tag & 0x1FFF_FFFC) == page_tag {
-                    let base = phys_line as usize;
-                    if base + 32 <= rdram.len() {
-                        for i in 0..8 {
-                            let off = base + i * 4;
-                            let w = u32::from_ne_bytes(rdram[off..off + 4].try_into().unwrap());
-                            if entry.words[i] != w {
-                                return false;
-                            }
+                    let off = phys_addr as usize;
+                    if off + 4 <= rdram.len() {
+                        let w = u32::from_ne_bytes(rdram[off..off + 4].try_into().unwrap());
+                        if entry.words[wi & 7] != w {
+                            return false;
                         }
                     }
                 }
@@ -1883,8 +1888,26 @@ impl CpuJit {
         true
     }
 
+    /// Clear ONLY the compiled entries belonging to `page_idx` from the 65536-entry L1 table,
+    /// avoiding a 1 MiB memset and cross-page tail-chain thrashing on single-page flushes.
+    #[inline]
+    fn clear_page_from_l1(&mut self, page_idx: usize, compiled_mask: &[u64; 16]) {
+        let page_base_idx = (page_idx << 10) & L1_CACHE_MASK;
+        for chunk in 0..16 {
+            let mut m = compiled_mask[chunk];
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let l1_idx = (page_base_idx + (chunk << 6) + bit) & L1_CACHE_MASK;
+                if ((self.l1[l1_idx].pc & 0x1FFF_FFFF) >> 12) as usize == page_idx {
+                    self.l1[l1_idx] = L1Entry { pc: EMPTY_L1_PC, func: 0 };
+                }
+            }
+        }
+    }
+
     /// Install any finished background-compiled blocks into `pages`, `l1`, and code bitmaps,
-    /// verifying that live RDRAM bytes still match `res.lines_hash` so overlay reloads / DMAs
+    /// verifying that live RDRAM bytes still match `res.words_hash` so overlay reloads / DMAs
     /// during async compilation can NEVER install stale machine code!
     #[inline(always)]
     fn drain_results(
@@ -1892,7 +1915,7 @@ impl CpuJit {
         rdram: &[u8],
         icache: &[device::cache::ICache; 512],
         code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
-        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
+        code_words: &mut [[u64; 16]; CPU_JIT_PAGES],
     ) {
         let Some(rx) = &self.result_rx else {
             return;
@@ -1914,9 +1937,9 @@ impl CpuJit {
                 continue;
             }
             page.queued_mask[word_idx >> 6] &= !(1u64 << (word_idx & 63));
-            let live_hash = Self::hash_rdram_page_lines(rdram, page_idx, res.lines_mask);
-            if live_hash != res.lines_hash
-                || !Self::icache_lines_coherent(icache, rdram, page_idx, res.lines_mask)
+            let live_hash = Self::hash_rdram_page_words(rdram, page_idx, &res.words_mask);
+            if live_hash != res.words_hash
+                || !Self::icache_words_coherent(icache, rdram, page_idx, &res.words_mask)
             {
                 // RDRAM overlay changed or I-Cache holds stale un-invalidated words: discard!
                 self.orphaned_compiles += 1;
@@ -1927,10 +1950,12 @@ impl CpuJit {
             }
             page.entries[word_idx] = res.func;
             page.compiled_mask[word_idx >> 6] |= 1u64 << (word_idx & 63);
+            for k in 0..16 {
+                page.code_words[k] |= res.words_mask[k];
+                code_words[page_idx][k] |= res.words_mask[k];
+            }
             code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
-            code_lines[page_idx][0] |= res.lines_mask[0];
-            code_lines[page_idx][1] |= res.lines_mask[1];
-            page.lines_hash = Self::hash_rdram_page_lines(rdram, page_idx, code_lines[page_idx]);
+            page.words_hash = Self::hash_rdram_page_words(rdram, page_idx, &page.code_words);
 
             let l1_idx = ((res.entry_pc >> 2) as usize) & L1_CACHE_MASK;
             self.l1[l1_idx].func = res.func;
@@ -1939,8 +1964,8 @@ impl CpuJit {
             self.stat_compiles += 1;
             if self.stats_enabled && self.stat_compiles % 500 == 0 {
                 eprintln!(
-                    "[CPU-JIT] compiles={} page_flushes={} flush_alls={} reclaims={} last_pc={:#x}",
-                    self.stat_compiles, self.stat_flushes, self.stat_flush_alls, self.stat_reclaims, res.entry_pc
+                    "[CPU-JIT] compiles={} page_flushes={} false_dirty={} flush_alls={} reclaims={} last_pc={:#x}",
+                    self.stat_compiles, self.stat_flushes, self.stat_false_dirty, self.stat_flush_alls, self.stat_reclaims, res.entry_pc
                 );
             }
         }
@@ -1953,7 +1978,7 @@ impl CpuJit {
     fn reclaim_code_cache(
         &mut self,
         code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
-        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
+        code_words: &mut [[u64; 16]; CPU_JIT_PAGES],
         dirty_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
     ) {
         self.stat_reclaims += 1;
@@ -1964,7 +1989,7 @@ impl CpuJit {
             *page = None;
         }
         *code_pages = [0; CPU_JIT_PAGE_WORDS];
-        code_lines.fill([0; 2]);
+        code_words.fill([0; 16]);
         *dirty_pages = [0; CPU_JIT_PAGE_WORDS];
         if let Some(rx) = &self.result_rx {
             while rx.try_recv().is_ok() {}
@@ -1986,7 +2011,7 @@ impl CpuJit {
         rdram: &[u8],
         icache: &[device::cache::ICache; 512],
         code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
-        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
+        code_words: &mut [[u64; 16]; CPU_JIT_PAGES],
         dirty_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
         invalidate_all: &mut bool,
         verify_all: &mut bool,
@@ -2002,78 +2027,70 @@ impl CpuJit {
                 }
             }
             *code_pages = [0; CPU_JIT_PAGE_WORDS];
-            code_lines.fill([0; 2]);
+            code_words.fill([0; 16]);
             *dirty_pages = [0; CPU_JIT_PAGE_WORDS];
             *invalidate_all = false;
             *verify_all = false;
             if self.orphaned_compiles >= MAX_ORPHANED_COMPILES {
-                self.reclaim_code_cache(code_pages, code_lines, dirty_pages);
+                self.reclaim_code_cache(code_pages, code_words, dirty_pages);
             }
             return;
         }
 
-        // On savestate/rollback load: re-hash only active code pages against live RDRAM so
-        // unchanged code (e.g. rollback frames or static engine pages) incurs ZERO recompiles!
+        // On savestate/rollback load: mark all active code pages dirty so the exact-word
+        // check below only flushes pages whose compiled instruction words actually changed.
         if *verify_all {
             *verify_all = false;
             for w in 0..CPU_JIT_PAGE_WORDS {
-                let mut mask = code_pages[w] & !dirty_pages[w];
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let page_idx = (w << 6) | bit;
-                    let changed = match &self.pages[page_idx] {
-                        Some(page) => {
-                            let live = Self::hash_rdram_page_lines(rdram, page_idx, code_lines[page_idx]);
-                            live != page.lines_hash
-                                || !Self::icache_lines_coherent(
-                                    icache,
-                                    rdram,
-                                    page_idx,
-                                    code_lines[page_idx],
-                                )
-                        }
-                        None => true,
-                    };
-                    if changed {
-                        dirty_pages[w] |= 1u64 << bit;
-                    }
-                }
+                dirty_pages[w] |= code_pages[w];
             }
         }
 
-        let mut any = false;
         for w in 0..CPU_JIT_PAGE_WORDS {
             let mut mask = dirty_pages[w];
             if mask == 0 {
                 continue;
             }
-            any = true;
             dirty_pages[w] = 0;
-            code_pages[w] &= !mask;
             while mask != 0 {
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let page_idx = (w << 6) | bit;
+                let mut compiled_to_clear: Option<[u64; 16]> = None;
                 if let Some(page) = &mut self.pages[page_idx] {
+                    if page.compiled_count > 0 {
+                        let live = Self::hash_rdram_page_words(rdram, page_idx, &page.code_words);
+                        if live == page.words_hash
+                            && Self::icache_words_coherent(icache, rdram, page_idx, &page.code_words)
+                        {
+                            // False-positive dirty (e.g. mutable data sharing a 32-byte line with
+                            // code, or CACHE/savestate on unchanged code): keep compiled code intact!
+                            self.stat_false_dirty += 1;
+                            continue;
+                        }
+                        compiled_to_clear = Some(page.compiled_mask);
+                    }
                     self.orphaned_compiles += page.compiled_count as u64;
                     page.compiled_count = 0;
-                    page.lines_hash = 0;
+                    page.flush_count = page.flush_count.saturating_add(1);
+                    page.code_words = [0; 16];
+                    page.words_hash = 0;
                     page.epoch = page.epoch.wrapping_add(1);
                     page.entries.fill(0);
                     page.compiled_mask = [0; 16];
                     page.queued_mask = [0; 16];
                     page.hits.fill(0);
                 }
-                code_lines[page_idx] = [0; 2];
+                if let Some(cm) = compiled_to_clear {
+                    self.clear_page_from_l1(page_idx, &cm);
+                }
+                code_pages[w] &= !(1u64 << bit);
+                code_words[page_idx] = [0; 16];
                 self.stat_flushes += 1;
             }
         }
-        if any {
-            self.l1.fill(L1Entry { pc: EMPTY_L1_PC, func: 0 });
-        }
         if self.orphaned_compiles >= MAX_ORPHANED_COMPILES {
-            self.reclaim_code_cache(code_pages, code_lines, dirty_pages);
+            self.reclaim_code_cache(code_pages, code_words, dirty_pages);
         }
     }
 
@@ -2085,12 +2102,12 @@ impl CpuJit {
         rdram: &[u8],
         icache: &[device::cache::ICache; 512],
         code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
-        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
+        code_words: &mut [[u64; 16]; CPU_JIT_PAGES],
         entry_pc: u64,
         fr_mode: bool,
         cur_cycles: u64,
     ) -> usize {
-        self.drain_results(rdram, icache, code_pages, code_lines);
+        self.drain_results(rdram, icache, code_pages, code_words);
 
         let phys = entry_pc & 0x1FFF_FFFF;
         let page_idx = (phys >> 12) as usize;
@@ -2100,10 +2117,12 @@ impl CpuJit {
             entries: Box::new([0; WORDS_PER_PAGE]),
             compiled_mask: [0; 16],
             queued_mask: [0; 16],
+            code_words: [0; 16],
             hits: Box::new([0; WORDS_PER_PAGE]),
             epoch: 0,
             compiled_count: 0,
-            lines_hash: 0,
+            flush_count: 0,
+            words_hash: 0,
         });
 
         let func = page.entries[word_idx];
@@ -2118,7 +2137,13 @@ impl CpuJit {
         page.hits[word_idx] = c;
 
         if !self.job_txs.is_empty() {
-            if c >= ASYNC_COMPILE_THRESHOLD {
+            // Back off compilation on genuinely self-modifying pages so hot SMC never saturates workers.
+            let threshold = if page.flush_count >= 16 {
+                128
+            } else {
+                ASYNC_COMPILE_THRESHOLD
+            };
+            if c >= threshold {
                 let qword = word_idx >> 6;
                 let qbit = 1u64 << (word_idx & 63);
                 if (page.queued_mask[qword] & qbit) == 0 {
@@ -2154,14 +2179,14 @@ impl CpuJit {
 
         let compiled_mask = page.compiled_mask;
         let page_bytes = copy_page_bytes(rdram, page_idx);
-        let (f, lines_mask) = self.local_compiler.compile_superblock(
+        let (f, words_mask) = self.local_compiler.compile_superblock(
             &page_bytes,
             &compiled_mask,
             entry_pc,
             fr_mode,
             self.allow_tail_chain,
         );
-        if !Self::icache_lines_coherent(icache, rdram, page_idx, lines_mask) {
+        if !Self::icache_words_coherent(icache, rdram, page_idx, &words_mask) {
             self.orphaned_compiles += 1;
             return 0;
         }
@@ -2171,10 +2196,12 @@ impl CpuJit {
         }
         page.entries[word_idx] = f;
         page.compiled_mask[word_idx >> 6] |= 1u64 << (word_idx & 63);
+        for k in 0..16 {
+            page.code_words[k] |= words_mask[k];
+            code_words[page_idx][k] |= words_mask[k];
+        }
         code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
-        code_lines[page_idx][0] |= lines_mask[0];
-        code_lines[page_idx][1] |= lines_mask[1];
-        page.lines_hash = Self::hash_rdram_page_lines(rdram, page_idx, code_lines[page_idx]);
+        page.words_hash = Self::hash_rdram_page_words(rdram, page_idx, &page.code_words);
 
         let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
         self.l1[l1_idx].func = f;
@@ -2183,8 +2210,8 @@ impl CpuJit {
         self.stat_compiles += 1;
         if self.stats_enabled && self.stat_compiles % 500 == 0 {
             eprintln!(
-                "[CPU-JIT] compiles={} page_flushes={} flush_alls={} reclaims={} last_pc={:#x}",
-                self.stat_compiles, self.stat_flushes, self.stat_flush_alls, self.stat_reclaims, entry_pc
+                "[CPU-JIT] compiles={} page_flushes={} false_dirty={} flush_alls={} reclaims={} last_pc={:#x}",
+                self.stat_compiles, self.stat_flushes, self.stat_false_dirty, self.stat_flush_alls, self.stat_reclaims, entry_pc
             );
         }
         f
@@ -2196,7 +2223,7 @@ impl CpuJit {
         rdram: &[u8],
         icache: &[device::cache::ICache; 512],
         code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
-        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
+        code_words: &mut [[u64; 16]; CPU_JIT_PAGES],
         entry_pc: u64,
         fr_mode: bool,
         allow_tail_chain: bool,
@@ -2216,10 +2243,9 @@ impl CpuJit {
                 return f;
             }
         }
-        let line_in_page = ((phys >> 5) & 0x7F) as usize;
-        let mut entry_mask = [0u64; 2];
-        entry_mask[line_in_page >> 6] = 1u64 << (line_in_page & 63);
-        if !Self::icache_lines_coherent(icache, rdram, page_idx, entry_mask) {
+        let mut entry_words = [0u64; 16];
+        entry_words[word_idx >> 6] = 1u64 << (word_idx & 63);
+        if !Self::icache_words_coherent(icache, rdram, page_idx, &entry_words) {
             return 0;
         }
         let page_bytes = copy_page_bytes(rdram, page_idx);
@@ -2227,14 +2253,14 @@ impl CpuJit {
             .as_ref()
             .map(|p| p.compiled_mask)
             .unwrap_or([0; 16]);
-        let (f, lines_mask) = self.local_compiler.compile_superblock(
+        let (f, words_mask) = self.local_compiler.compile_superblock(
             &page_bytes,
             &compiled_mask,
             entry_pc,
             fr_mode,
             allow_tail_chain,
         );
-        if !Self::icache_lines_coherent(icache, rdram, page_idx, lines_mask) {
+        if !Self::icache_words_coherent(icache, rdram, page_idx, &words_mask) {
             self.orphaned_compiles += 1;
             return 0;
         }
@@ -2242,20 +2268,24 @@ impl CpuJit {
             entries: Box::new([0; WORDS_PER_PAGE]),
             compiled_mask: [0; 16],
             queued_mask: [0; 16],
+            code_words: [0; 16],
             hits: Box::new([0; WORDS_PER_PAGE]),
             epoch: 0,
             compiled_count: 0,
-            lines_hash: 0,
+            flush_count: 0,
+            words_hash: 0,
         });
         if page.entries[word_idx] == 0 {
             page.compiled_count = page.compiled_count.saturating_add(1);
         }
         page.entries[word_idx] = f;
         page.compiled_mask[word_idx >> 6] |= 1u64 << (word_idx & 63);
+        for k in 0..16 {
+            page.code_words[k] |= words_mask[k];
+            code_words[page_idx][k] |= words_mask[k];
+        }
         code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
-        code_lines[page_idx][0] |= lines_mask[0];
-        code_lines[page_idx][1] |= lines_mask[1];
-        page.lines_hash = Self::hash_rdram_page_lines(rdram, page_idx, code_lines[page_idx]);
+        page.words_hash = Self::hash_rdram_page_words(rdram, page_idx, &page.code_words);
         if allow_tail_chain {
             let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
             self.l1[l1_idx].func = f;
@@ -4072,7 +4102,7 @@ pub fn run(device: &mut device::Device) {
                     &device.rdram.mem,
                     &device.memory.icache,
                     &mut device.jit.cpu_code_pages,
-                    &mut device.jit.cpu_code_lines,
+                    &mut device.jit.cpu_code_words,
                     &mut device.jit.cpu_dirty_pages,
                     &mut device.jit.cpu_invalidate_all,
                     &mut device.jit.cpu_verify_all,
@@ -4104,7 +4134,7 @@ pub fn run(device: &mut device::Device) {
                 &device.rdram.mem,
                 &device.memory.icache,
                 &mut device.jit.cpu_code_pages,
-                &mut device.jit.cpu_code_lines,
+                &mut device.jit.cpu_code_words,
                 pc,
                 fr_mode,
                 ctx.cycles,
@@ -4181,7 +4211,7 @@ pub fn run(device: &mut device::Device) {
                             &device.rdram.mem,
                             &device.memory.icache,
                             &mut device.jit.cpu_code_pages,
-                            &mut device.jit.cpu_code_lines,
+                            &mut device.jit.cpu_code_words,
                         );
                     }
                 }
@@ -4200,7 +4230,7 @@ pub fn run(device: &mut device::Device) {
                         &device.rdram.mem,
                         &device.memory.icache,
                         &mut device.jit.cpu_code_pages,
-                        &mut device.jit.cpu_code_lines,
+                        &mut device.jit.cpu_code_words,
                     );
                 }
             }
@@ -4254,7 +4284,7 @@ pub fn run(device: &mut device::Device) {
                         &device.rdram.mem,
                         &device.memory.icache,
                         &mut device.jit.cpu_code_pages,
-                        &mut device.jit.cpu_code_lines,
+                        &mut device.jit.cpu_code_words,
                     );
                 }
             }
@@ -4334,7 +4364,7 @@ fn run_verified(device: &mut device::Device) {
                 &device.rdram.mem,
                 &device.memory.icache,
                 &mut device.jit.cpu_code_pages,
-                &mut device.jit.cpu_code_lines,
+                &mut device.jit.cpu_code_words,
                 &mut device.jit.cpu_dirty_pages,
                 &mut device.jit.cpu_invalidate_all,
                 &mut device.jit.cpu_verify_all,
@@ -4360,7 +4390,7 @@ fn run_verified(device: &mut device::Device) {
             &device.rdram.mem,
             &device.memory.icache,
             &mut device.jit.cpu_code_pages,
-            &mut device.jit.cpu_code_lines,
+            &mut device.jit.cpu_code_words,
             pc,
             fr_mode,
             verify_tail,

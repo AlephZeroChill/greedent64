@@ -85,11 +85,10 @@ pub fn read_mem(
 
 pub fn write_mem(device: &mut device::Device, address: u64, value: u32, mask: u32) {
     let masked_address = address as usize & RDRAM_MASK;
-    device.jit.invalidate_cpu_page(masked_address as u64);
 
     ui::video::check_rdram_write(masked_address as u32, 4);
 
-    let mut data = u32::from_ne_bytes(
+    let old_data = u32::from_ne_bytes(
         device
             .rdram
             .mem
@@ -98,7 +97,11 @@ pub fn write_mem(device: &mut device::Device, address: u64, value: u32, mask: u3
             .try_into()
             .unwrap_or_default(),
     );
+    let mut data = old_data;
     device::memory::masked_write_32(&mut data, value, mask);
+    if data != old_data {
+        device.jit.invalidate_cpu_word(masked_address as u64);
+    }
     device
         .rdram
         .mem
