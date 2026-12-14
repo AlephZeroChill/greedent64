@@ -170,6 +170,7 @@ pub(crate) fn create_jit_module(
     let mut flag_builder = settings::builder();
     flag_builder.set("opt_level", opt_level).unwrap();
     flag_builder.set("enable_verifier", "false").unwrap();
+    flag_builder.set("preserve_frame_pointers", "true").unwrap();
     if fast_regalloc {
         flag_builder.set("regalloc_algorithm", "single_pass").unwrap();
     }

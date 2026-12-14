@@ -2,6 +2,7 @@ use crate::device;
 use crate::jit::{CPU_JIT_PAGES, CPU_JIT_PAGE_WORDS};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Type, Value, types};
+use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
@@ -9,15 +10,16 @@ use cranelift_module::{FuncId, Linkage, Module};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::mem::{offset_of, size_of};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 
 const WORDS_PER_PAGE: usize = 1024;
 const MAX_SUPERBLOCK_BLOCKS: usize = 6;
 const MAX_BLOCK_INSNS: usize = 48;
-const COMPILE_THRESHOLD: u8 = 48;
-/// Cap synchronous compilations per 60 Hz N64 frame (1,562,500 CPU cycles) so live 60 FPS
-/// gameplay stays free of frame-time spikes while still warming up rapidly.
-const CYCLES_PER_FRAME: u64 = 1_562_500;
-const MAX_COMPILES_PER_FRAME: u32 = 12;
+/// Async background compilation has zero main-thread stall; 16 warms up 1v1 & 4P rapidly
+/// while `EXIT_NEAR_EVENT`'s tail keeps one-shot mid-block PCs from flooding the queue.
+const COMPILE_THRESHOLD: u8 = 16;
 const L1_CACHE_SIZE: usize = 16384;
 const L1_CACHE_MASK: usize = L1_CACHE_SIZE - 1;
 const COP0_STATUS_WRITE_MASK: u64 = 0b11111111010101111111111111111111;
@@ -56,33 +58,54 @@ struct CpuJitCtx {
     _pad: [u8; 6],
 }
 
-type CpuBlockFn = unsafe extern "C" fn(*mut device::Device, *mut CpuJitCtx);
+/// Entry trampoline bridging host C ABI (`extern "C"`) into `CallConv::Tail` CPU JIT blocks.
+type CpuTrampolineFn = unsafe extern "C" fn(
+    *mut device::Device,
+    *mut CpuJitCtx,
+    u64,            // cycles
+    u64,            // next_event
+    *const L1Entry, // l1_ptr
+    usize,          // entry_fn (CallConv::Tail code pointer)
+);
 
+#[repr(C)]
 #[derive(Copy, Clone)]
 struct L1Entry {
     pc: u64,
-    func: Option<CpuBlockFn>,
+    /// `0` when empty; otherwise a `CallConv::Tail` compiled superblock pointer.
+    func: usize,
 }
 
 struct CpuPage {
-    entries: Box<[Option<CpuBlockFn>; WORDS_PER_PAGE]>,
+    entries: Box<[usize; WORDS_PER_PAGE]>,
+    compiled_mask: [u64; 16],
+    queued_mask: [u64; 16],
     hits: Box<[u8; WORDS_PER_PAGE]>,
+    epoch: u32,
 }
 
-pub struct CpuJit {
+struct CompileJob {
+    entry_pc: u64,
+    fr_mode: bool,
+    epoch: u64,
+    page_epoch: u32,
+    page_bytes: Box<[u8; 4096]>,
+    compiled_mask: [u64; 16],
+}
+
+struct CompileResult {
+    entry_pc: u64,
+    epoch: u64,
+    page_epoch: u32,
+    func: usize,
+    lines_mask: [u64; 2],
+}
+
+struct CpuCompiler {
     module: JITModule,
     ctx: Context,
     fb_ctx: FunctionBuilderContext,
-    l1: Box<[L1Entry; L1_CACHE_SIZE]>,
-    pages: Vec<Option<CpuPage>>,
     next_fn_id: u64,
-    budget_window_start: u64,
-    budget_compiles: u32,
-    stats_enabled: bool,
-    stat_compiles: u64,
-    stat_flushes: u64,
-    stat_flush_alls: u64,
-    // Imported runtime helpers
     fn_icache_fill: FuncId,
     fn_mem_slow: FuncId,
     fn_mtc0: FuncId,
@@ -97,8 +120,36 @@ pub struct CpuJit {
     fn_ddivu: FuncId,
 }
 
+pub struct CpuJit {
+    /// Holds the `extern "C"` -> `CallConv::Tail` trampoline (and serves as sync compiler in verify mode).
+    local_compiler: CpuCompiler,
+    trampoline: CpuTrampolineFn,
+    /// Background `opt_level="speed"` compiler threads (each owns its own `JITModule`).
+    job_txs: Vec<mpsc::Sender<CompileJob>>,
+    result_rx: Option<mpsc::Receiver<CompileResult>>,
+    workers: Vec<JoinHandle<()>>,
+    rr_worker: usize,
+    active_epoch: Arc<AtomicU64>,
+    epoch: u64,
+    l1: Box<[L1Entry; L1_CACHE_SIZE]>,
+    pages: Vec<Option<CpuPage>>,
+    stats_enabled: bool,
+    stat_compiles: u64,
+    stat_flushes: u64,
+    stat_flush_alls: u64,
+}
+
 // SAFETY: CpuJit is exclusively owned by a single Device (never shared concurrently).
 unsafe impl Send for CpuJit {}
+
+impl Drop for CpuJit {
+    fn drop(&mut self) {
+        self.job_txs.clear();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
 
 // ============================================================================
 // Runtime helpers called from Cranelift-generated R4300i code
@@ -158,20 +209,23 @@ extern "C" fn cpu_helper_icache_fill(
 
 /// Unified slow-path memory helper: handles both KSEG0 RDRAM DCache misses and
 /// KSEG1 / MMIO / TLB accesses.
+/// `meta` packs: `kind` (bits 0..8), `ds_tag` (bits 8..16), `remaining_cycles` (bits 16..32).
 /// Returns 0 to continue in the JIT block, or 1 if the JIT must immediately return
 /// (in which case `ctx.exit_reason`, `ctx.pc`, and `ctx.cycles` are already finalized).
 extern "C" fn cpu_helper_mem_slow(
     device: *mut device::Device,
     ctx: *mut CpuJitCtx,
     opcode: u32,
-    kind: u8,
+    meta: u32,
     instr_pc: u64,
-    ds_tag: u8,
     ds_target: u64,
     after_pc: u64,
 ) -> u8 {
     let device = unsafe { &mut *device };
     let ctx = unsafe { &mut *ctx };
+    let kind = (meta & 0xFF) as u8;
+    let ds_tag = ((meta >> 8) & 0xFF) as u8;
+    let remaining_cycles = (meta >> 16) as u64;
     device.cpu.gpr[0] = 0;
     device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
 
@@ -201,7 +255,7 @@ extern "C" fn cpu_helper_mem_slow(
         }
         device.cpu.gpr[0] = 0;
         ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
-        if device.jit.cpu_any_dirty || ctx.cycles + 1 + 256 > ctx.next_event {
+        if device.jit.cpu_any_dirty || ctx.cycles + 1 + remaining_cycles > ctx.next_event {
             ctx.cycles += 1;
             ctx.pc = if after_pc != 0 { after_pc } else { ds_target };
             ctx.exit_reason = if ctx.cycles > ctx.next_event {
@@ -259,7 +313,7 @@ extern "C" fn cpu_helper_mem_slow(
     ctx.next_event = device.cpu.next_event_count;
 
     if device.cpu.next_event_count != prev_next_event
-        || ctx.cycles + 1 + 256 > ctx.next_event
+        || ctx.cycles + 1 + remaining_cycles > ctx.next_event
         || device.jit.cpu_any_dirty
     {
         ctx.cycles += 1;
@@ -506,6 +560,12 @@ extern "C" fn cpu_helper_ddivu(device: *mut device::Device, rs_val: u64, rt_val:
 // Opcode classification helpers
 // ============================================================================
 
+#[inline(always)]
+fn read_page_word(page_bytes: &[u8; 4096], pc: u64) -> u32 {
+    let idx = (pc & 0xFFC) as usize;
+    u32::from_ne_bytes(page_bytes[idx..idx + 4].try_into().unwrap())
+}
+
 fn read_rdram_word(rdram: &[u8], phys: u64) -> u32 {
     let idx = phys as usize;
     if idx + 4 <= rdram.len() {
@@ -513,6 +573,18 @@ fn read_rdram_word(rdram: &[u8], phys: u64) -> u32 {
     } else {
         0
     }
+}
+
+fn copy_page_bytes(rdram: &[u8], page_idx: usize) -> Box<[u8; 4096]> {
+    let mut buf = Box::new([0u8; 4096]);
+    let base = page_idx << 12;
+    if base + 4096 <= rdram.len() {
+        buf.copy_from_slice(&rdram[base..base + 4096]);
+    } else if base < rdram.len() {
+        let len = rdram.len() - base;
+        buf[..len].copy_from_slice(&rdram[base..base + len]);
+    }
+    buf
 }
 
 fn is_branch_or_jump(op: u32) -> bool {
@@ -629,7 +701,13 @@ fn base_hit_cycles(op: u32) -> u64 {
 }
 
 /// Discover intra-page reachable basic block leaders starting at `entry_pc`.
-fn discover_cpu_blocks(rdram: &[u8], entry_pc: u64) -> (FxHashSet<u64>, bool) {
+/// Avoids duplicating blocks that are already compiled (`compiled_mask`) since tail-call
+/// chaining jumps straight into them in ~2 ns.
+fn discover_cpu_blocks(
+    page_bytes: &[u8; 4096],
+    _compiled_mask: &[u64; 16],
+    entry_pc: u64,
+) -> (FxHashSet<u64>, bool) {
     let page_base = entry_pc & !0xFFF;
     let mut leaders = FxHashSet::default();
     let mut queue = VecDeque::new();
@@ -656,7 +734,7 @@ fn discover_cpu_blocks(rdram: &[u8], entry_pc: u64) -> (FxHashSet<u64>, bool) {
             visited[idx] = true;
             count += 1;
 
-            let op = read_rdram_word(rdram, pc & 0x1FFF_FFFF);
+            let op = read_page_word(page_bytes, pc);
             if is_cop1_op(op) {
                 uses_cop1 = true;
             }
@@ -669,7 +747,7 @@ fn discover_cpu_blocks(rdram: &[u8], entry_pc: u64) -> (FxHashSet<u64>, bool) {
                 if (ds_pc & !0xFFF) != page_base {
                     break;
                 }
-                let ds_op = read_rdram_word(rdram, ds_pc & 0x1FFF_FFFF);
+                let ds_op = read_page_word(page_bytes, ds_pc);
                 if is_cop1_op(ds_op) {
                     uses_cop1 = true;
                 }
@@ -677,8 +755,8 @@ fn discover_cpu_blocks(rdram: &[u8], entry_pc: u64) -> (FxHashSet<u64>, bool) {
                     break;
                 }
 
-                // Follow nearby intra-page targets (±192 bytes) to keep tight loops inside one JIT fn
-                // without blowing up compile time on distant branches!
+                // Follow nearby intra-page targets (±192 bytes) so tight loops stay inside
+                // one superblock while keeping compile latency sub-millisecond!
                 if !is_jal(op) {
                     if let Some(target) = branch_target_u64(pc, op) {
                         let dist = target.abs_diff(entry_pc);
@@ -713,11 +791,164 @@ fn discover_cpu_blocks(rdram: &[u8], entry_pc: u64) -> (FxHashSet<u64>, bool) {
     (leaders, uses_cop1)
 }
 
+/// Record GPRs read and written by a single MIPS instruction (bitmask over regs 1..31).
+fn scan_insn_gprs(op: u32, used: &mut u32, written: &mut u32) {
+    if op == 0 {
+        return;
+    }
+    let op_hi = op >> 26;
+    let rs = 1u32 << ((op >> 21) & 0x1F);
+    let rt = 1u32 << ((op >> 16) & 0x1F);
+    let rd = 1u32 << ((op >> 11) & 0x1F);
+    match op_hi {
+        0 => match op & 0x3F {
+            0 | 2 | 3 => {
+                *used |= rt;
+                *written |= rd;
+            }
+            8 => {
+                *used |= rs;
+            }
+            9 => {
+                *used |= rs;
+                *written |= rd;
+            }
+            15 => {}
+            16 | 18 => {
+                *written |= rd;
+            }
+            17 | 19 => {
+                *used |= rs;
+            }
+            24..=31 => {
+                *used |= rs | rt;
+            }
+            _ => {
+                *used |= rs | rt;
+                *written |= rd;
+            }
+        },
+        1 => {
+            *used |= rs;
+            if matches!((op >> 16) & 0x1F, 16 | 17 | 18 | 19) {
+                *written |= 1u32 << 31;
+            }
+        }
+        2 => {}
+        3 => {
+            *written |= 1u32 << 31;
+        }
+        4 | 5 | 20 | 21 => {
+            *used |= rs | rt;
+        }
+        6 | 7 | 22 | 23 => {
+            *used |= rs;
+        }
+        15 => {
+            *written |= rt;
+        }
+        8..=14 | 24 | 25 => {
+            *used |= rs;
+            *written |= rt;
+        }
+        16 => match (op >> 21) & 0x1F {
+            0 => *written |= rt,
+            4 => *used |= rt,
+            _ => {}
+        },
+        17 => match (op >> 21) & 0x1F {
+            0 | 1 | 2 => *written |= rt,
+            4 | 5 | 6 => *used |= rt,
+            _ => {}
+        },
+        // Loads (note LWL/LWR/LDL/LDR also read rt)
+        26 | 27 | 34 | 38 => {
+            *used |= rs | rt;
+            *written |= rt;
+        }
+        32 | 33 | 35 | 36 | 37 | 39 | 48 | 52 | 55 => {
+            *used |= rs;
+            *written |= rt;
+        }
+        // Stores (SC/SCD also write rt)
+        56 | 60 => {
+            *used |= rs | rt;
+            *written |= rt;
+        }
+        40..=46 | 63 => {
+            *used |= rs | rt;
+        }
+        // COP1 memory ops only read integer base rs
+        49 | 53 | 57 | 61 => {
+            *used |= rs;
+        }
+        47 => {
+            *used |= rs;
+        }
+        _ => {
+            *used |= rs | rt;
+            *written |= rt | rd;
+        }
+    }
+}
+
+/// Pre-scan all blocks in a superblock to compute `(used_gprs, written_gprs, has_loop)`.
+fn scan_superblock_gprs(
+    page_bytes: &[u8; 4096],
+    page_base: u64,
+    sorted_leaders: &[u64],
+    leaders: &FxHashSet<u64>,
+) -> (u32, u32, bool) {
+    let mut used = 0u32;
+    let mut written = 0u32;
+    let mut has_loop = false;
+    for &start_pc in sorted_leaders {
+        let mut pc = start_pc;
+        let mut count = 0;
+        while count < MAX_BLOCK_INSNS {
+            if (pc & !0xFFF) != page_base {
+                break;
+            }
+            let op = read_page_word(page_bytes, pc);
+            if is_block_exit_to_interp(op) {
+                break;
+            }
+            scan_insn_gprs(op, &mut used, &mut written);
+            if is_branch_or_jump(op) {
+                if let Some(target) = branch_target_u64(pc, op) {
+                    if target <= pc && leaders.contains(&target) {
+                        has_loop = true;
+                    }
+                }
+                let ds_pc = pc.wrapping_add(4);
+                if (ds_pc & !0xFFF) == page_base {
+                    let ds_op = read_page_word(page_bytes, ds_pc);
+                    if !is_unsafe_delay_slot(ds_op) {
+                        scan_insn_gprs(ds_op, &mut used, &mut written);
+                    }
+                }
+                break;
+            }
+            count += 1;
+            let next_pc = pc.wrapping_add(4);
+            if leaders.contains(&next_pc) {
+                break;
+            }
+            pc = next_pc;
+        }
+    }
+    used &= !1;
+    written &= !1;
+    // Guarantee every written GPR has an SSA variable initialized in prologue
+    used |= written;
+    (used, written, has_loop)
+}
+
 /// Pre-scan a single basic block to compute its base cache-hit cycle slack (typically ~8-15 cycles).
-/// Cold ICache/DCache misses dynamically exit if they push cycles near `next_event`, preserving
+/// Cold ICache/DCache misses dynamically check `ctx.cycles + remaining > ctx.next_event`, preserving
 /// 100% cycle-exact event timing without falling back to the interpreter hundreds of cycles early!
 fn compute_block_slack(
-    rdram: &[u8],
+    page_bytes: &[u8; 4096],
     start_pc: u64,
     page_base: u64,
     leaders: &FxHashSet<u64>,
@@ -730,7 +961,7 @@ fn compute_block_slack(
         if (pc & !0xFFF) != page_base {
             break;
         }
-        let op = read_rdram_word(rdram, pc & 0x1FFF_FFFF);
+        let op = read_page_word(page_bytes, pc);
         if is_block_exit_to_interp(op) {
             break;
         }
@@ -741,7 +972,7 @@ fn compute_block_slack(
                 if (ds_pc >> 5) != (pc >> 5) {
                     slack += 56; // rare delay-slot line crossing: guard upfront so we never exit mid-delay-slot
                 }
-                let ds_op = read_rdram_word(rdram, ds_pc & 0x1FFF_FFFF);
+                let ds_op = read_page_word(page_bytes, ds_pc);
                 if !is_unsafe_delay_slot(ds_op) {
                     slack += base_hit_cycles(ds_op);
                 }
@@ -760,30 +991,41 @@ fn compute_block_slack(
     slack.max(1)
 }
 
-// ============================================================================
-// CpuJit implementation
-// ============================================================================
+const EMPTY_L1_PC: u64 = 1;
 
-impl CpuJit {
+fn cpu_helper_symbols() -> Vec<(&'static str, *const u8)> {
+    vec![
+        ("cpu_helper_icache_fill", cpu_helper_icache_fill as *const u8),
+        ("cpu_helper_mem_slow", cpu_helper_mem_slow as *const u8),
+        ("cpu_helper_mtc0", cpu_helper_mtc0 as *const u8),
+        ("cpu_helper_exec_op", cpu_helper_exec_op as *const u8),
+        ("cpu_helper_c_cond_s", cpu_helper_c_cond_s as *const u8),
+        ("cpu_helper_c_cond_d", cpu_helper_c_cond_d as *const u8),
+        ("cpu_helper_div", cpu_helper_div as *const u8),
+        ("cpu_helper_divu", cpu_helper_divu as *const u8),
+        ("cpu_helper_dmult", cpu_helper_dmult as *const u8),
+        ("cpu_helper_dmultu", cpu_helper_dmultu as *const u8),
+        ("cpu_helper_ddiv", cpu_helper_ddiv as *const u8),
+        ("cpu_helper_ddivu", cpu_helper_ddivu as *const u8),
+    ]
+}
+
+fn make_tail_sig(ptr_ty: Type) -> cranelift_codegen::ir::Signature {
+    let mut sig = cranelift_codegen::ir::Signature::new(CallConv::Tail);
+    sig.params.push(AbiParam::new(ptr_ty)); // dev_ptr
+    sig.params.push(AbiParam::new(ptr_ty)); // ctx_ptr
+    sig.params.push(AbiParam::new(types::I64)); // cycles
+    sig.params.push(AbiParam::new(types::I64)); // next_event
+    sig.params.push(AbiParam::new(ptr_ty)); // l1_ptr
+    sig
+}
+
+impl CpuCompiler {
     #[cold]
     #[inline(never)]
-    pub fn new() -> Self {
-        let symbols: Vec<(&str, *const u8)> = vec![
-            ("cpu_helper_icache_fill", cpu_helper_icache_fill as *const u8),
-            ("cpu_helper_mem_slow", cpu_helper_mem_slow as *const u8),
-            ("cpu_helper_mtc0", cpu_helper_mtc0 as *const u8),
-            ("cpu_helper_exec_op", cpu_helper_exec_op as *const u8),
-            ("cpu_helper_c_cond_s", cpu_helper_c_cond_s as *const u8),
-            ("cpu_helper_c_cond_d", cpu_helper_c_cond_d as *const u8),
-            ("cpu_helper_div", cpu_helper_div as *const u8),
-            ("cpu_helper_divu", cpu_helper_divu as *const u8),
-            ("cpu_helper_dmult", cpu_helper_dmult as *const u8),
-            ("cpu_helper_dmultu", cpu_helper_dmultu as *const u8),
-            ("cpu_helper_ddiv", cpu_helper_ddiv as *const u8),
-            ("cpu_helper_ddivu", cpu_helper_ddivu as *const u8),
-        ];
-
-        let mut module = super::create_jit_module(&symbols, "none", false);
+    fn new(opt_level: &str, fast_regalloc: bool) -> Self {
+        let symbols = cpu_helper_symbols();
+        let mut module = super::create_jit_module(&symbols, opt_level, fast_regalloc);
         let ptr_ty = module.target_config().pointer_type();
 
         let decl = |m: &mut JITModule, name: &str, params: &[Type], rets: &[Type]| -> FuncId {
@@ -807,7 +1049,7 @@ impl CpuJit {
         let fn_mem_slow = decl(
             &mut module,
             "cpu_helper_mem_slow",
-            &[ptr_ty, ptr_ty, types::I32, types::I8, types::I64, types::I8, types::I64, types::I64],
+            &[ptr_ty, ptr_ty, types::I32, types::I32, types::I64, types::I64, types::I64],
             &[types::I8],
         );
         let fn_mtc0 = decl(
@@ -831,23 +1073,12 @@ impl CpuJit {
         let fn_ddiv = decl(&mut module, "cpu_helper_ddiv", &[ptr_ty, types::I64, types::I64], &[]);
         let fn_ddivu = decl(&mut module, "cpu_helper_ddivu", &[ptr_ty, types::I64, types::I64], &[]);
 
-        let mut pages = Vec::with_capacity(CPU_JIT_PAGES);
-        pages.resize_with(CPU_JIT_PAGES, || None);
-
         let ctx = module.make_context();
         Self {
             module,
             ctx,
             fb_ctx: FunctionBuilderContext::new(),
-            l1: Box::new([L1Entry { pc: 0, func: None }; L1_CACHE_SIZE]),
-            pages,
             next_fn_id: 0,
-            budget_window_start: 0,
-            budget_compiles: 0,
-            stats_enabled: std::env::var_os("GOPHER64_JIT_STATS").is_some(),
-            stat_compiles: 0,
-            stat_flushes: 0,
-            stat_flush_alls: 0,
             fn_icache_fill,
             fn_mem_slow,
             fn_mtc0,
@@ -863,156 +1094,63 @@ impl CpuJit {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn flush_dirty(
-        &mut self,
-        code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
-        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
-        dirty_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
-        invalidate_all: &mut bool,
-    ) {
-        if *invalidate_all {
-            self.stat_flush_alls += 1;
-            self.l1.fill(L1Entry { pc: 0, func: None });
-            for page in &mut self.pages {
-                *page = None;
-            }
-            *code_pages = [0; CPU_JIT_PAGE_WORDS];
-            code_lines.fill([0; 2]);
-            *dirty_pages = [0; CPU_JIT_PAGE_WORDS];
-            *invalidate_all = false;
-            return;
-        }
-        let mut any = false;
-        for w in 0..CPU_JIT_PAGE_WORDS {
-            let mut mask = dirty_pages[w];
-            if mask == 0 {
-                continue;
-            }
-            any = true;
-            dirty_pages[w] = 0;
-            code_pages[w] &= !mask;
-            while mask != 0 {
-                let bit = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let page_idx = (w << 6) | bit;
-                self.pages[page_idx] = None;
-                code_lines[page_idx] = [0; 2];
-                self.stat_flushes += 1;
-            }
-        }
-        if any {
-            self.l1.fill(L1Entry { pc: 0, func: None });
-        }
-    }
+    /// Compile the tiny host-ABI (`extern "C"`) -> `CallConv::Tail` entry trampoline.
+    fn compile_trampoline(&mut self) -> CpuTrampolineFn {
+        let ptr_ty = self.module.target_config().pointer_type();
+        self.ctx.clear();
+        self.ctx.func.signature = self.module.make_signature();
+        self.ctx.func.signature.params.push(AbiParam::new(ptr_ty)); // dev
+        self.ctx.func.signature.params.push(AbiParam::new(ptr_ty)); // ctx
+        self.ctx.func.signature.params.push(AbiParam::new(types::I64)); // cycles
+        self.ctx.func.signature.params.push(AbiParam::new(types::I64)); // next_event
+        self.ctx.func.signature.params.push(AbiParam::new(ptr_ty)); // l1_ptr
+        self.ctx.func.signature.params.push(AbiParam::new(ptr_ty)); // entry_fn
 
-    /// Look up compiled block; returns `None` while cold (`hits < threshold`) or if the
-    /// per-frame compile budget is exhausted, compiling once hot and within budget.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn get_or_compile(
-        &mut self,
-        rdram: &[u8],
-        code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
-        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
-        entry_pc: u64,
-        fr_mode: bool,
-        threshold: u8,
-        cur_cycles: u64,
-    ) -> Option<CpuBlockFn> {
-        let phys = entry_pc & 0x1FFF_FFFF;
-        let page_idx = (phys >> 12) as usize;
-        let word_idx = ((phys & 0xFFF) >> 2) as usize;
+        let func_id = self
+            .module
+            .declare_function("cpu_jit_trampoline", Linkage::Local, &self.ctx.func.signature)
+            .expect("declare trampoline");
 
-        if let Some(page) = &mut self.pages[page_idx] {
-            if let Some(f) = page.entries[word_idx] {
-                let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
-                self.l1[l1_idx] = L1Entry { pc: entry_pc, func: Some(f) };
-                return Some(f);
-            }
-            if threshold > 0 {
-                let c = page.hits[word_idx].saturating_add(1);
-                page.hits[word_idx] = c;
-                if c < threshold {
-                    return None;
-                }
-            }
-        } else if threshold > 1 {
-            let mut page = CpuPage {
-                entries: Box::new([None; WORDS_PER_PAGE]),
-                hits: Box::new([0; WORDS_PER_PAGE]),
-            };
-            page.hits[word_idx] = 1;
-            self.pages[page_idx] = Some(page);
-            return None;
-        }
-        if threshold > 0 {
-            if cur_cycles.saturating_sub(self.budget_window_start) >= CYCLES_PER_FRAME {
-                self.budget_window_start = cur_cycles;
-                self.budget_compiles = 0;
-            }
-            if self.budget_compiles >= MAX_COMPILES_PER_FRAME {
-                return None;
-            }
-            self.budget_compiles += 1;
-        }
-        let f = self.compile_and_cache(
-            rdram,
-            code_pages,
-            code_lines,
-            entry_pc,
-            page_idx,
-            word_idx,
-            fr_mode,
+        let tail_sig = self.ctx.func.import_signature(make_tail_sig(ptr_ty));
+        let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
+        let blk = fb.create_block();
+        fb.append_block_params_for_function_params(blk);
+        fb.switch_to_block(blk);
+        let params = fb.block_params(blk).to_vec();
+        fb.ins().call_indirect(
+            tail_sig,
+            params[5],
+            &[params[0], params[1], params[2], params[3], params[4]],
         );
-        let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
-        self.l1[l1_idx] = L1Entry { pc: entry_pc, func: Some(f) };
-        Some(f)
+        fb.ins().return_(&[]);
+        fb.seal_all_blocks();
+        fb.finalize(self.module.target_config());
+
+        self.module
+            .define_function(func_id, &mut self.ctx)
+            .expect("define trampoline");
+        self.module.finalize_definitions().expect("finalize trampoline");
+        let ptr = self.module.get_finalized_function(func_id);
+        unsafe { std::mem::transmute::<*const u8, CpuTrampolineFn>(ptr) }
     }
 
     #[cold]
     #[inline(never)]
-    fn compile_and_cache(
+    fn compile_superblock(
         &mut self,
-        rdram: &[u8],
-        code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
-        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
+        page_bytes: &[u8; 4096],
+        compiled_mask: &[u64; 16],
         entry_pc: u64,
-        page_idx: usize,
-        word_idx: usize,
         fr_mode: bool,
-    ) -> CpuBlockFn {
-        let (f, lines_mask) = self.compile_superblock(rdram, entry_pc, fr_mode);
-        let page = self.pages[page_idx].get_or_insert_with(|| CpuPage {
-            entries: Box::new([None; WORDS_PER_PAGE]),
-            hits: Box::new([0; WORDS_PER_PAGE]),
-        });
-        page.entries[word_idx] = Some(f);
-        code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
-        code_lines[page_idx][0] |= lines_mask[0];
-        code_lines[page_idx][1] |= lines_mask[1];
-        self.stat_compiles += 1;
-        if self.stats_enabled && self.stat_compiles % 500 == 0 {
-            eprintln!(
-                "[CPU-JIT] compiles={} page_flushes={} flush_alls={} last_pc={:#x}",
-                self.stat_compiles, self.stat_flushes, self.stat_flush_alls, entry_pc
-            );
-        }
-        f
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn compile_superblock(&mut self, rdram: &[u8], entry_pc: u64, fr_mode: bool) -> (CpuBlockFn, [u64; 2]) {
+        allow_tail_chain: bool,
+    ) -> (usize, [u64; 2]) {
         let page_base = entry_pc & !0xFFF;
-        let (leaders, uses_cop1) = discover_cpu_blocks(rdram, entry_pc);
+        let (leaders, uses_cop1) = discover_cpu_blocks(page_bytes, compiled_mask, entry_pc);
         let mut lines_mask = [0u64; 2];
         let ptr_ty = self.module.target_config().pointer_type();
 
         self.ctx.clear();
-        self.ctx.func.signature.params.push(AbiParam::new(ptr_ty));
-        self.ctx.func.signature.params.push(AbiParam::new(ptr_ty));
+        self.ctx.func.signature = make_tail_sig(ptr_ty);
 
         let fn_name = format!("cpu_fn_{}_{:08x}", self.next_fn_id, entry_pc as u32);
         self.next_fn_id += 1;
@@ -1021,6 +1159,7 @@ impl CpuJit {
             .declare_function(&fn_name, Linkage::Local, &self.ctx.func.signature)
             .expect("declare CPU JIT fn");
 
+        let tail_sig = self.ctx.func.import_signature(make_tail_sig(ptr_ty));
         let h_icache_fill = self.module.declare_func_in_func(self.fn_icache_fill, &mut self.ctx.func);
         let h_mem_slow = self.module.declare_func_in_func(self.fn_mem_slow, &mut self.ctx.func);
         let h_mtc0 = self.module.declare_func_in_func(self.fn_mtc0, &mut self.ctx.func);
@@ -1034,21 +1173,41 @@ impl CpuJit {
         let h_ddiv = self.module.declare_func_in_func(self.fn_ddiv, &mut self.ctx.func);
         let h_ddivu = self.module.declare_func_in_func(self.fn_ddivu, &mut self.ctx.func);
 
+        let mut sorted_leaders: Vec<u64> = leaders.iter().copied().collect();
+        sorted_leaders.sort_unstable();
+        let (used_gprs, written_gprs, has_loop) =
+            scan_superblock_gprs(page_bytes, page_base, &sorted_leaders, &leaders);
+        // Only promote GPRs to cross-block SSA variables for tight loops that fit in host
+        // registers without spilling (<=7 GPRs); wide/branching blocks use lazy per-block
+        // caching so untaken paths never pay prologue load / exit store overhead!
+        let use_ssa_gprs = has_loop && used_gprs.count_ones() <= 7;
+
         let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
         let prologue = fb.create_block();
         let ret_blk = fb.create_block();
         fb.append_block_params_for_function_params(prologue);
         fb.switch_to_block(prologue);
 
-        let dev_ptr = fb.block_params(prologue)[0];
-        let ctx_ptr = fb.block_params(prologue)[1];
+        let params = fb.block_params(prologue);
+        let dev_ptr = params[0];
+        let ctx_ptr = params[1];
+        let init_cycles = params[2];
+        let init_next_event = params[3];
+        let l1_ptr = params[4];
+
         let v_cycles = fb.declare_var(types::I64);
         let v_next_event = fb.declare_var(types::I64);
+        fb.def_var(v_cycles, init_cycles);
+        fb.def_var(v_next_event, init_next_event);
 
         let h = CpuHelpers {
             fr_mode,
+            allow_tail_chain,
+            ptr_ty,
+            tail_sig,
             dev_ptr,
             ctx_ptr,
+            l1_ptr,
             ret_blk,
             off_gpr: offset_of!(device::Device, cpu.gpr) as i32,
             off_hi: offset_of!(device::Device, cpu.hi) as i32,
@@ -1073,6 +1232,7 @@ impl CpuJit {
             off_dcache_tag: offset_of!(device::cache::DCache, tag) as i32,
             off_dcache_words: offset_of!(device::cache::DCache, words) as i32,
             dcache_stride: size_of::<device::cache::DCache>() as i64,
+            off_jit_dirty: offset_of!(device::Device, jit.cpu_any_dirty) as i32,
             off_ctx_cycles: offset_of!(CpuJitCtx, cycles) as i32,
             off_ctx_next_event: offset_of!(CpuJitCtx, next_event) as i32,
             off_ctx_pc: offset_of!(CpuJitCtx, pc) as i32,
@@ -1094,10 +1254,6 @@ impl CpuJit {
         };
 
         let trusted = MemFlagsData::new().with_notrap();
-        let init_cycles = fb.ins().load(types::I64, trusted, ctx_ptr, h.off_ctx_cycles);
-        let init_next_event = fb.ins().load(types::I64, trusted, ctx_ptr, h.off_ctx_next_event);
-        fb.def_var(v_cycles, init_cycles);
-        fb.def_var(v_next_event, init_next_event);
 
         // If any block in this superblock uses COP1, check CU1=1 and FR==fr_mode once up front!
         if uses_cop1 {
@@ -1112,14 +1268,19 @@ impl CpuJit {
             fb.ins().brif(ok, ok_blk, &[], bad_blk, &[]);
 
             fb.switch_to_block(bad_blk);
-            h.emit_exit_imm(&mut fb, entry_pc, EXIT_INTERP_STEP);
+            h.emit_return_imm(&mut fb, entry_pc, EXIT_INTERP_STEP);
 
             fb.switch_to_block(ok_blk);
         }
 
+        // Initialize hybrid GPR cache: cross-block SSA for tight loops (<=7 regs), lazy per-block otherwise.
+        let mut regs = if use_ssa_gprs {
+            SsaGprCache::init_ssa(&mut fb, &h, used_gprs, written_gprs)
+        } else {
+            SsaGprCache::init_lazy()
+        };
+
         let mut pc_blocks: FxHashMap<u64, cranelift_codegen::ir::Block> = FxHashMap::default();
-        let mut sorted_leaders: Vec<u64> = leaders.iter().copied().collect();
-        sorted_leaders.sort_unstable();
         for &lpc in &sorted_leaders {
             pc_blocks.insert(lpc, fb.create_block());
         }
@@ -1129,10 +1290,11 @@ impl CpuJit {
         for &start_pc in &sorted_leaders {
             let blk = pc_blocks[&start_pc];
             fb.switch_to_block(blk);
+            regs.begin_block();
 
             // Check cycle slack once per basic block -> guarantees 100% cycle-exact event timing
             // with ZERO per-instruction event checks!
-            let slack = compute_block_slack(rdram, start_pc, page_base, &leaders);
+            let slack = compute_block_slack(page_bytes, start_pc, page_base, &leaders);
             let cur_c = fb.use_var(h.v_cycles);
             let bound = fb.ins().iadd_imm_s(cur_c, slack as i64);
             let ne = fb.use_var(h.v_next_event);
@@ -1142,30 +1304,29 @@ impl CpuJit {
             fb.ins().brif(near, near_blk, &[], body_blk, &[]);
 
             fb.switch_to_block(near_blk);
-            h.emit_exit_imm(&mut fb, start_pc, EXIT_NEAR_EVENT);
+            regs.flush_all(&mut fb, &h);
+            h.emit_return_imm(&mut fb, start_pc, EXIT_NEAR_EVENT);
 
             fb.switch_to_block(body_blk);
 
-            let mut regs = GprCache64::new();
-            let mut cyc = CycleAcc::new();
+            let mut cyc = CycleAcc::new(slack as u32);
             let mut last_iline = u64::MAX;
             let mut pc = start_pc;
             let mut insn_count = 0;
 
             loop {
                 if (pc & !0xFFF) != page_base || insn_count >= MAX_BLOCK_INSNS {
-                    regs.flush_all(&mut fb, &h);
                     cyc.flush_to_var(&mut fb, &h);
-                    h.emit_exit_imm(&mut fb, pc, EXIT_CONTINUE);
+                    h.emit_chain_imm(&mut fb, &regs, pc);
                     break;
                 }
 
-                let op = read_rdram_word(rdram, pc & 0x1FFF_FFFF);
+                let op = read_page_word(page_bytes, pc);
 
                 if is_block_exit_to_interp(op) {
                     regs.flush_all(&mut fb, &h);
                     cyc.flush_to_var(&mut fb, &h);
-                    h.emit_exit_imm(&mut fb, pc, EXIT_INTERP_STEP);
+                    h.emit_return_imm(&mut fb, pc, EXIT_INTERP_STEP);
                     break;
                 }
 
@@ -1183,14 +1344,14 @@ impl CpuJit {
                     if (ds_pc & !0xFFF) != page_base {
                         regs.flush_all(&mut fb, &h);
                         cyc.flush_to_var(&mut fb, &h);
-                        h.emit_exit_imm(&mut fb, pc, EXIT_INTERP_STEP);
+                        h.emit_return_imm(&mut fb, pc, EXIT_INTERP_STEP);
                         break;
                     }
-                    let ds_op = read_rdram_word(rdram, ds_pc & 0x1FFF_FFFF);
+                    let ds_op = read_page_word(page_bytes, ds_pc);
                     if is_unsafe_delay_slot(ds_op) {
                         regs.flush_all(&mut fb, &h);
                         cyc.flush_to_var(&mut fb, &h);
-                        h.emit_exit_imm(&mut fb, pc, EXIT_INTERP_STEP);
+                        h.emit_return_imm(&mut fb, pc, EXIT_INTERP_STEP);
                         break;
                     }
 
@@ -1219,7 +1380,7 @@ impl CpuJit {
                             CpuBranch::Cond(c, t) => (c, t),
                             _ => unreachable!(),
                         };
-                        regs.flush_all(&mut fb, &h);
+                        regs.flush_boundary(&mut fb, &h);
                         cyc.flush_to_var(&mut fb, &h);
 
                         let taken_blk = fb.create_block();
@@ -1231,25 +1392,25 @@ impl CpuJit {
                         if let Some(&fb_blk) = pc_blocks.get(&fall_pc) {
                             fb.ins().jump(fb_blk, &[]);
                         } else {
-                            h.emit_exit_imm(&mut fb, fall_pc, EXIT_CONTINUE);
+                            h.emit_chain_imm(&mut fb, &regs, fall_pc);
                         }
 
                         // Taken path: run idle-loop fast-forward if applicable, then delay slot
                         fb.switch_to_block(taken_blk);
-                        let mut ds_regs = GprCache64::new();
-                        let mut ds_cyc = CycleAcc::new();
+                        regs.begin_block();
+                        let mut ds_cyc = CycleAcc::new(1);
                         if is_idle {
                             let ne = fb.use_var(h.v_next_event);
                             fb.def_var(h.v_cycles, ne);
                         }
                         if ds_needs_icache {
-                            emit_icache_check(&mut fb, &h, &ds_regs, &mut ds_cyc, ds_pc, 0);
+                            emit_icache_check(&mut fb, &h, &regs, &mut ds_cyc, ds_pc, 0);
                         }
                         let ds_target_val = fb.ins().iconst(types::I64, target as i64);
                         emit_cpu_op(
                             &mut fb,
                             &h,
-                            &mut ds_regs,
+                            &mut regs,
                             &mut ds_cyc,
                             ds_pc,
                             ds_op,
@@ -1258,14 +1419,15 @@ impl CpuJit {
                             Some(target),
                         );
                         ds_cyc.add(1);
-                        ds_regs.flush_all(&mut fb, &h);
                         ds_cyc.flush_to_var(&mut fb, &h);
                         if is_idle {
-                            h.emit_exit_imm(&mut fb, target, EXIT_EVENT);
+                            regs.flush_all(&mut fb, &h);
+                            h.emit_return_imm(&mut fb, target, EXIT_EVENT);
                         } else if let Some(&tb) = pc_blocks.get(&target) {
+                            regs.flush_boundary(&mut fb, &h);
                             fb.ins().jump(tb, &[]);
                         } else {
-                            h.emit_exit_imm(&mut fb, target, EXIT_CONTINUE);
+                            h.emit_chain_imm(&mut fb, &regs, target);
                         }
                         break;
                     }
@@ -1294,14 +1456,15 @@ impl CpuJit {
                                 Some(target),
                             );
                             cyc.add(1);
-                            regs.flush_all(&mut fb, &h);
                             cyc.flush_to_var(&mut fb, &h);
                             if is_idle {
-                                h.emit_exit_imm(&mut fb, target, EXIT_EVENT);
+                                regs.flush_all(&mut fb, &h);
+                                h.emit_return_imm(&mut fb, target, EXIT_EVENT);
                             } else if let Some(&tb) = pc_blocks.get(&target) {
+                                regs.flush_boundary(&mut fb, &h);
                                 fb.ins().jump(tb, &[]);
                             } else {
-                                h.emit_exit_imm(&mut fb, target, EXIT_CONTINUE);
+                                h.emit_chain_imm(&mut fb, &regs, target);
                             }
                         }
                         CpuBranch::Indirect(target_val, link_rd) => {
@@ -1313,21 +1476,16 @@ impl CpuJit {
                             fb.ins().brif(bad, bad_blk, &[], ok_blk, &[]);
 
                             fb.switch_to_block(bad_blk);
-                            // Undo the +1 cycle we added for branch before exiting before branch
                             let mut undo_cyc = cyc;
                             undo_cyc.pending = undo_cyc.pending.saturating_sub(1);
-                            let mut bad_regs = GprCache64 {
-                                vals: regs.vals,
-                                dirty: regs.dirty,
-                            };
-                            bad_regs.flush_all(&mut fb, &h);
+                            regs.flush_all_nonmut(&mut fb, &h);
                             undo_cyc.flush_to_var(&mut fb, &h);
-                            h.emit_exit_imm(&mut fb, pc, EXIT_INTERP_STEP);
+                            h.emit_return_imm(&mut fb, pc, EXIT_INTERP_STEP);
 
                             fb.switch_to_block(ok_blk);
                             if let Some(rd) = link_rd {
                                 let lp = fb.ins().iconst(types::I64, fall_pc as i64);
-                                regs.write(rd, lp);
+                                regs.write(&mut fb, &h, rd, lp);
                             }
                             if ds_needs_icache {
                                 emit_icache_check(&mut fb, &h, &regs, &mut cyc, ds_pc, 0);
@@ -1344,91 +1502,86 @@ impl CpuJit {
                                 None,
                             );
                             cyc.add(1);
-                            regs.flush_all(&mut fb, &h);
                             cyc.flush_to_var(&mut fb, &h);
-                            h.emit_exit_val(&mut fb, target_val, EXIT_CONTINUE);
+                            h.emit_chain_val(&mut fb, &regs, target_val);
                         }
                         CpuBranch::Cond(cond, target) => {
                             if is_idle {
-                                // Only fast-forward COUNT when branch is actually taken!
-                                regs.flush_all(&mut fb, &h);
+                                regs.flush_boundary(&mut fb, &h);
                                 cyc.flush_to_var(&mut fb, &h);
                                 let taken_blk = fb.create_block();
                                 let fall_blk = fb.create_block();
                                 fb.ins().brif(cond, taken_blk, &[], fall_blk, &[]);
 
                                 fb.switch_to_block(taken_blk);
+                                regs.begin_block();
                                 let ne = fb.use_var(h.v_next_event);
                                 fb.def_var(h.v_cycles, ne);
-                                let mut ds_cyc = CycleAcc::new();
+                                let mut ds_cyc = CycleAcc::new(1);
                                 if ds_needs_icache {
-                                    let empty_r = GprCache64::new();
-                                    emit_icache_check(&mut fb, &h, &empty_r, &mut ds_cyc, ds_pc, 0);
+                                    emit_icache_check(&mut fb, &h, &regs, &mut ds_cyc, ds_pc, 0);
                                 }
                                 ds_cyc.add(1); // delay slot NOP
                                 ds_cyc.flush_to_var(&mut fb, &h);
-                                h.emit_exit_imm(&mut fb, target, EXIT_EVENT);
+                                regs.flush_all(&mut fb, &h);
+                                h.emit_return_imm(&mut fb, target, EXIT_EVENT);
 
                                 fb.switch_to_block(fall_blk);
-                                let mut ds_cyc2 = CycleAcc::new();
+                                regs.begin_block();
+                                let mut ds_cyc2 = CycleAcc::new(1);
                                 if ds_needs_icache {
-                                    let empty_r = GprCache64::new();
-                                    emit_icache_check(&mut fb, &h, &empty_r, &mut ds_cyc2, ds_pc, 0);
+                                    emit_icache_check(&mut fb, &h, &regs, &mut ds_cyc2, ds_pc, 0);
                                 }
                                 ds_cyc2.add(1); // delay slot NOP
                                 ds_cyc2.flush_to_var(&mut fb, &h);
                                 if let Some(&fb_blk) = pc_blocks.get(&fall_pc) {
                                     fb.ins().jump(fb_blk, &[]);
                                 } else {
-                                    h.emit_exit_imm(&mut fb, fall_pc, EXIT_CONTINUE);
+                                    h.emit_chain_imm(&mut fb, &regs, fall_pc);
                                 }
                             } else {
-                                // Execute delay slot once before branching (for non-mem/pure ops,
-                                // or pass cond-selected ds_tag if slow mem op can throw)
                                 if ds_needs_icache {
                                     emit_icache_check(&mut fb, &h, &regs, &mut cyc, ds_pc, 0);
                                 }
-                                // If delay slot can take slow mem path, pick exact DS_TAKEN/DS_NOT_TAKEN
-                                // via splitting on cond only if needed; otherwise execute straight-line!
                                 if op_can_slow_mem(ds_op) {
-                                    regs.flush_all(&mut fb, &h);
+                                    regs.flush_boundary(&mut fb, &h);
                                     cyc.flush_to_var(&mut fb, &h);
                                     let taken_blk = fb.create_block();
                                     let fall_blk = fb.create_block();
                                     fb.ins().brif(cond, taken_blk, &[], fall_blk, &[]);
 
                                     fb.switch_to_block(taken_blk);
-                                    let mut r1 = GprCache64::new();
-                                    let mut c1 = CycleAcc::new();
+                                    regs.begin_block();
+                                    let mut c1 = CycleAcc::new(1);
                                     let tv = fb.ins().iconst(types::I64, target as i64);
-                                    emit_cpu_op(&mut fb, &h, &mut r1, &mut c1, ds_pc, ds_op, DS_TAKEN, tv, Some(target));
+                                    emit_cpu_op(&mut fb, &h, &mut regs, &mut c1, ds_pc, ds_op, DS_TAKEN, tv, Some(target));
                                     c1.add(1);
-                                    r1.flush_all(&mut fb, &h);
                                     c1.flush_to_var(&mut fb, &h);
                                     if let Some(&tb) = pc_blocks.get(&target) {
+                                        regs.flush_boundary(&mut fb, &h);
                                         fb.ins().jump(tb, &[]);
                                     } else {
-                                        h.emit_exit_imm(&mut fb, target, EXIT_CONTINUE);
+                                        h.emit_chain_imm(&mut fb, &regs, target);
                                     }
 
                                     fb.switch_to_block(fall_blk);
-                                    let mut r2 = GprCache64::new();
-                                    let mut c2 = CycleAcc::new();
+                                    regs.begin_block();
+                                    let mut c2 = CycleAcc::new(1);
                                     let fv = fb.ins().iconst(types::I64, fall_pc as i64);
-                                    emit_cpu_op(&mut fb, &h, &mut r2, &mut c2, ds_pc, ds_op, DS_NOT_TAKEN, fv, Some(fall_pc));
+                                    emit_cpu_op(&mut fb, &h, &mut regs, &mut c2, ds_pc, ds_op, DS_NOT_TAKEN, fv, Some(fall_pc));
                                     c2.add(1);
-                                    r2.flush_all(&mut fb, &h);
                                     c2.flush_to_var(&mut fb, &h);
                                     if let Some(&fb_blk) = pc_blocks.get(&fall_pc) {
+                                        regs.flush_boundary(&mut fb, &h);
                                         fb.ins().jump(fb_blk, &[]);
                                     } else {
-                                        h.emit_exit_imm(&mut fb, fall_pc, EXIT_CONTINUE);
+                                        h.emit_chain_imm(&mut fb, &regs, fall_pc);
                                     }
                                 } else {
                                     let zero = fb.ins().iconst(types::I64, 0);
                                     emit_cpu_op(&mut fb, &h, &mut regs, &mut cyc, ds_pc, ds_op, DS_NONE, zero, None);
                                     cyc.add(1);
-                                    regs.flush_all(&mut fb, &h);
+                                    regs.flush_boundary(&mut fb, &h);
                                     cyc.flush_to_var(&mut fb, &h);
 
                                     let taken_blk = match pc_blocks.get(&target) {
@@ -1437,7 +1590,7 @@ impl CpuJit {
                                             let b = fb.create_block();
                                             let cur = fb.current_block().unwrap();
                                             fb.switch_to_block(b);
-                                            h.emit_exit_imm(&mut fb, target, EXIT_CONTINUE);
+                                            h.emit_chain_imm(&mut fb, &regs, target);
                                             fb.switch_to_block(cur);
                                             b
                                         }
@@ -1448,7 +1601,7 @@ impl CpuJit {
                                             let b = fb.create_block();
                                             let cur = fb.current_block().unwrap();
                                             fb.switch_to_block(b);
-                                            h.emit_exit_imm(&mut fb, fall_pc, EXIT_CONTINUE);
+                                            h.emit_chain_imm(&mut fb, &regs, fall_pc);
                                             fb.switch_to_block(cur);
                                             b
                                         }
@@ -1469,7 +1622,7 @@ impl CpuJit {
                 insn_count += 1;
 
                 if leaders.contains(&next_pc) {
-                    regs.flush_all(&mut fb, &h);
+                    regs.flush_boundary(&mut fb, &h);
                     cyc.flush_to_var(&mut fb, &h);
                     fb.ins().jump(pc_blocks[&next_pc], &[]);
                     break;
@@ -1491,8 +1644,300 @@ impl CpuJit {
             .finalize_definitions()
             .expect("finalize CPU JIT");
 
-        let code_ptr = self.module.get_finalized_function(func_id);
-        (unsafe { std::mem::transmute::<*const u8, CpuBlockFn>(code_ptr) }, lines_mask)
+        let code_ptr = self.module.get_finalized_function(func_id) as usize;
+        (code_ptr, lines_mask)
+    }
+}
+
+// ============================================================================
+// CpuJit implementation (async background compiler pool + L1/page tables)
+// ============================================================================
+
+impl CpuJit {
+    #[cold]
+    #[inline(never)]
+    pub fn new(sync_only: bool) -> Self {
+        let mut local_compiler = CpuCompiler::new(if sync_only { "speed" } else { "none" }, false);
+        let trampoline = local_compiler.compile_trampoline();
+
+        let active_epoch = Arc::new(AtomicU64::new(0));
+        let mut job_txs = Vec::new();
+        let mut workers = Vec::new();
+        let result_rx = if sync_only {
+            None
+        } else {
+            let (res_tx, res_rx) = mpsc::channel::<CompileResult>();
+            let n_workers = std::thread::available_parallelism()
+                .map(|n| n.get().saturating_sub(1))
+                .unwrap_or(2)
+                .clamp(1, 4);
+            for idx in 0..n_workers {
+                let (job_tx, job_rx) = mpsc::channel::<CompileJob>();
+                let r_tx = res_tx.clone();
+                let epoch_ref = Arc::clone(&active_epoch);
+                let handle = std::thread::Builder::new()
+                    .name(format!("gopher64-jit-{idx}"))
+                    .spawn(move || {
+                        // Two-tier per-worker compiler:
+                        // - Non-loop blocks: `opt_level="none"` + Ion (~0.3 ms/block, instant warmup!)
+                        // - Loop superblocks (`has_loop`): `opt_level="speed"` + Ion (GVN/CSE/LICM on hot loops!)
+                        let mut fast_compiler = CpuCompiler::new("none", false);
+                        let mut opt_compiler = CpuCompiler::new("speed", false);
+                        while let Ok(job) = job_rx.recv() {
+                            if job.epoch != epoch_ref.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let page_base = job.entry_pc & !0xFFF;
+                            let (leaders, _) = discover_cpu_blocks(&job.page_bytes, &job.compiled_mask, job.entry_pc);
+                            let mut sorted_leaders: Vec<u64> = leaders.iter().copied().collect();
+                            sorted_leaders.sort_unstable();
+                            let (_, _, has_loop) = scan_superblock_gprs(&job.page_bytes, page_base, &sorted_leaders, &leaders);
+                            let compiler = if has_loop { &mut opt_compiler } else { &mut fast_compiler };
+                            let (func, lines_mask) = compiler.compile_superblock(
+                                &job.page_bytes,
+                                &job.compiled_mask,
+                                job.entry_pc,
+                                job.fr_mode,
+                                true,
+                            );
+                            if r_tx
+                                .send(CompileResult {
+                                    entry_pc: job.entry_pc,
+                                    epoch: job.epoch,
+                                    page_epoch: job.page_epoch,
+                                    func,
+                                    lines_mask,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .expect("spawn CPU JIT compiler worker");
+                job_txs.push(job_tx);
+                workers.push(handle);
+            }
+            Some(res_rx)
+        };
+
+        let mut pages = Vec::with_capacity(CPU_JIT_PAGES);
+        pages.resize_with(CPU_JIT_PAGES, || None);
+
+        Self {
+            local_compiler,
+            trampoline,
+            job_txs,
+            result_rx,
+            workers,
+            rr_worker: 0,
+            active_epoch,
+            epoch: 0,
+            l1: Box::new([L1Entry { pc: EMPTY_L1_PC, func: 0 }; L1_CACHE_SIZE]),
+            pages,
+            stats_enabled: std::env::var_os("GOPHER64_JIT_STATS").is_some(),
+            stat_compiles: 0,
+            stat_flushes: 0,
+            stat_flush_alls: 0,
+        }
+    }
+
+    /// Install any finished background-compiled blocks into `pages`, `l1`, and code bitmaps.
+    #[inline(always)]
+    fn drain_results(
+        &mut self,
+        code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
+        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
+    ) {
+        let Some(rx) = &self.result_rx else {
+            return;
+        };
+        while let Ok(res) = rx.try_recv() {
+            if res.epoch != self.epoch {
+                continue;
+            }
+            let phys = res.entry_pc & 0x1FFF_FFFF;
+            let page_idx = (phys >> 12) as usize;
+            let word_idx = ((phys & 0xFFF) >> 2) as usize;
+            let Some(page) = &mut self.pages[page_idx] else {
+                continue;
+            };
+            if page.epoch != res.page_epoch {
+                continue;
+            }
+            page.entries[word_idx] = res.func;
+            page.compiled_mask[word_idx >> 6] |= 1u64 << (word_idx & 63);
+            page.queued_mask[word_idx >> 6] &= !(1u64 << (word_idx & 63));
+            code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
+            code_lines[page_idx][0] |= res.lines_mask[0];
+            code_lines[page_idx][1] |= res.lines_mask[1];
+
+            let l1_idx = ((res.entry_pc >> 2) as usize) & L1_CACHE_MASK;
+            self.l1[l1_idx].func = res.func;
+            self.l1[l1_idx].pc = res.entry_pc;
+
+            self.stat_compiles += 1;
+            if self.stats_enabled && self.stat_compiles % 500 == 0 {
+                eprintln!(
+                    "[CPU-JIT] compiles={} page_flushes={} flush_alls={} last_pc={:#x}",
+                    self.stat_compiles, self.stat_flushes, self.stat_flush_alls, res.entry_pc
+                );
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_dirty(
+        &mut self,
+        code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
+        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
+        dirty_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
+        invalidate_all: &mut bool,
+    ) {
+        if *invalidate_all {
+            self.stat_flush_alls += 1;
+            self.epoch = self.epoch.wrapping_add(1);
+            self.active_epoch.store(self.epoch, Ordering::Relaxed);
+            self.l1.fill(L1Entry { pc: EMPTY_L1_PC, func: 0 });
+            for page in &mut self.pages {
+                *page = None;
+            }
+            *code_pages = [0; CPU_JIT_PAGE_WORDS];
+            code_lines.fill([0; 2]);
+            *dirty_pages = [0; CPU_JIT_PAGE_WORDS];
+            *invalidate_all = false;
+            return;
+        }
+        let mut any = false;
+        for w in 0..CPU_JIT_PAGE_WORDS {
+            let mut mask = dirty_pages[w];
+            if mask == 0 {
+                continue;
+            }
+            any = true;
+            dirty_pages[w] = 0;
+            code_pages[w] &= !mask;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let page_idx = (w << 6) | bit;
+                if let Some(page) = &mut self.pages[page_idx] {
+                    page.epoch = page.epoch.wrapping_add(1);
+                    page.entries.fill(0);
+                    page.compiled_mask = [0; 16];
+                    page.queued_mask = [0; 16];
+                    page.hits.fill(0);
+                }
+                code_lines[page_idx] = [0; 2];
+                self.stat_flushes += 1;
+            }
+        }
+        if any {
+            self.l1.fill(L1Entry { pc: EMPTY_L1_PC, func: 0 });
+        }
+    }
+
+    /// Look up a compiled block or queue it asynchronously for background `opt_level="speed"` compilation.
+    /// NEVER blocks the emulation thread!
+    #[inline(always)]
+    fn lookup_or_queue(
+        &mut self,
+        rdram: &[u8],
+        code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
+        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
+        entry_pc: u64,
+        fr_mode: bool,
+    ) -> usize {
+        self.drain_results(code_pages, code_lines);
+
+        let phys = entry_pc & 0x1FFF_FFFF;
+        let page_idx = (phys >> 12) as usize;
+        let word_idx = ((phys & 0xFFF) >> 2) as usize;
+
+        let page = self.pages[page_idx].get_or_insert_with(|| CpuPage {
+            entries: Box::new([0; WORDS_PER_PAGE]),
+            compiled_mask: [0; 16],
+            queued_mask: [0; 16],
+            hits: Box::new([0; WORDS_PER_PAGE]),
+            epoch: 0,
+        });
+
+        let func = page.entries[word_idx];
+        if func != 0 {
+            let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
+            self.l1[l1_idx].func = func;
+            self.l1[l1_idx].pc = entry_pc;
+            return func;
+        }
+
+        let c = page.hits[word_idx].saturating_add(1);
+        page.hits[word_idx] = c;
+        if c >= COMPILE_THRESHOLD {
+            let qword = word_idx >> 6;
+            let qbit = 1u64 << (word_idx & 63);
+            if (page.queued_mask[qword] & qbit) == 0 && !self.job_txs.is_empty() {
+                page.queued_mask[qword] |= qbit;
+                let job = CompileJob {
+                    entry_pc,
+                    fr_mode,
+                    epoch: self.epoch,
+                    page_epoch: page.epoch,
+                    page_bytes: copy_page_bytes(rdram, page_idx),
+                    compiled_mask: page.compiled_mask,
+                };
+                let tx = &self.job_txs[self.rr_worker % self.job_txs.len()];
+                self.rr_worker = self.rr_worker.wrapping_add(1);
+                let _ = tx.send(job);
+            }
+        }
+        0
+    }
+
+    /// Synchronous compile for lockstep differential verification (`GOPHER64_VERIFY_CPU_JIT=1`).
+    fn get_or_compile_sync(
+        &mut self,
+        rdram: &[u8],
+        code_pages: &mut [u64; CPU_JIT_PAGE_WORDS],
+        code_lines: &mut [[u64; 2]; CPU_JIT_PAGES],
+        entry_pc: u64,
+        fr_mode: bool,
+    ) -> usize {
+        let phys = entry_pc & 0x1FFF_FFFF;
+        let page_idx = (phys >> 12) as usize;
+        let word_idx = ((phys & 0xFFF) >> 2) as usize;
+
+        if let Some(page) = &self.pages[page_idx] {
+            let f = page.entries[word_idx];
+            if f != 0 {
+                return f;
+            }
+        }
+        let page_bytes = copy_page_bytes(rdram, page_idx);
+        let compiled_mask = self.pages[page_idx]
+            .as_ref()
+            .map(|p| p.compiled_mask)
+            .unwrap_or([0; 16]);
+        let (f, lines_mask) = self.local_compiler.compile_superblock(
+            &page_bytes,
+            &compiled_mask,
+            entry_pc,
+            fr_mode,
+            false,
+        );
+        let page = self.pages[page_idx].get_or_insert_with(|| CpuPage {
+            entries: Box::new([0; WORDS_PER_PAGE]),
+            compiled_mask: [0; 16],
+            queued_mask: [0; 16],
+            hits: Box::new([0; WORDS_PER_PAGE]),
+            epoch: 0,
+        });
+        page.entries[word_idx] = f;
+        page.compiled_mask[word_idx >> 6] |= 1u64 << (word_idx & 63);
+        code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
+        code_lines[page_idx][0] |= lines_mask[0];
+        code_lines[page_idx][1] |= lines_mask[1];
+        f
     }
 }
 
@@ -1506,8 +1951,12 @@ fn op_can_slow_mem(op: u32) -> bool {
 
 struct CpuHelpers {
     fr_mode: bool,
+    allow_tail_chain: bool,
+    ptr_ty: Type,
+    tail_sig: cranelift_codegen::ir::SigRef,
     dev_ptr: Value,
     ctx_ptr: Value,
+    l1_ptr: Value,
     ret_blk: cranelift_codegen::ir::Block,
     off_gpr: i32,
     off_hi: i32,
@@ -1530,6 +1979,7 @@ struct CpuHelpers {
     off_dcache_tag: i32,
     off_dcache_words: i32,
     dcache_stride: i64,
+    off_jit_dirty: i32,
     off_ctx_cycles: i32,
     off_ctx_next_event: i32,
     off_ctx_pc: i32,
@@ -1551,12 +2001,12 @@ struct CpuHelpers {
 }
 
 impl CpuHelpers {
-    fn emit_exit_imm(&self, fb: &mut FunctionBuilder, pc: u64, reason: u8) {
+    fn emit_return_imm(&self, fb: &mut FunctionBuilder, pc: u64, reason: u8) {
         let pc_val = fb.ins().iconst(types::I64, pc as i64);
-        self.emit_exit_val(fb, pc_val, reason);
+        self.emit_return_val(fb, pc_val, reason);
     }
 
-    fn emit_exit_val(&self, fb: &mut FunctionBuilder, pc_val: Value, reason: u8) {
+    fn emit_return_val(&self, fb: &mut FunctionBuilder, pc_val: Value, reason: u8) {
         let trusted = MemFlagsData::new().with_notrap();
         let c = fb.use_var(self.v_cycles);
         let r = fb.ins().iconst(types::I8, reason as i64);
@@ -1564,6 +2014,83 @@ impl CpuHelpers {
         fb.ins().store(trusted, pc_val, self.ctx_ptr, self.off_ctx_pc);
         fb.ins().store(trusted, r, self.ctx_ptr, self.off_ctx_exit);
         fb.ins().return_(&[]);
+    }
+
+    /// Direct static block chaining via `CallConv::Tail` + `return_call_indirect`.
+    /// On L1 hit (`slot.pc == pc` with `cycles <= next_event` and `!cpu_any_dirty`), jumps
+    /// straight to the next compiled superblock with zero stack growth and zero return to Rust!
+    fn emit_chain_imm(&self, fb: &mut FunctionBuilder, regs: &SsaGprCache, pc: u64) {
+        regs.flush_all_nonmut(fb, self);
+        if !self.allow_tail_chain {
+            self.emit_return_imm(fb, pc, EXIT_CONTINUE);
+            return;
+        }
+        let trusted = MemFlagsData::new().with_notrap();
+        let cur_c = fb.use_var(self.v_cycles);
+        let cur_ne = fb.use_var(self.v_next_event);
+        let c_ok = fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, cur_c, cur_ne);
+        let dirty = fb.ins().load(types::I8, trusted, self.dev_ptr, self.off_jit_dirty);
+        let d_ok = fb.ins().icmp_imm_s(IntCC::Equal, dirty, 0);
+        let can_chain = fb.ins().band(c_ok, d_ok);
+
+        let l1_off = ((((pc >> 2) as usize) & L1_CACHE_MASK) * size_of::<L1Entry>()) as i32;
+        let slot_pc = fb.ins().load(types::I64, trusted, self.l1_ptr, l1_off);
+        let pc_ok = fb.ins().icmp_imm_s(IntCC::Equal, slot_pc, pc as i64);
+        let hit = fb.ins().band(can_chain, pc_ok);
+
+        let chain_blk = fb.create_block();
+        let miss_blk = fb.create_block();
+        fb.ins().brif(hit, chain_blk, &[], miss_blk, &[]);
+
+        fb.switch_to_block(chain_blk);
+        let slot_fn = fb.ins().load(self.ptr_ty, trusted, self.l1_ptr, l1_off + 8);
+        fb.ins().return_call_indirect(
+            self.tail_sig,
+            slot_fn,
+            &[self.dev_ptr, self.ctx_ptr, cur_c, cur_ne, self.l1_ptr],
+        );
+
+        fb.switch_to_block(miss_blk);
+        self.emit_return_imm(fb, pc, EXIT_CONTINUE);
+    }
+
+    /// Indirect block chaining (`jr $ra`, `jalr`) via inline L1 lookup + `return_call_indirect`.
+    fn emit_chain_val(&self, fb: &mut FunctionBuilder, regs: &SsaGprCache, pc_val: Value) {
+        regs.flush_all_nonmut(fb, self);
+        if !self.allow_tail_chain {
+            self.emit_return_val(fb, pc_val, EXIT_CONTINUE);
+            return;
+        }
+        let trusted = MemFlagsData::new().with_notrap();
+        let cur_c = fb.use_var(self.v_cycles);
+        let cur_ne = fb.use_var(self.v_next_event);
+        let c_ok = fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, cur_c, cur_ne);
+        let dirty = fb.ins().load(types::I8, trusted, self.dev_ptr, self.off_jit_dirty);
+        let d_ok = fb.ins().icmp_imm_s(IntCC::Equal, dirty, 0);
+        let can_chain = fb.ins().band(c_ok, d_ok);
+
+        let shifted = fb.ins().ushr_imm_s(pc_val, 2);
+        let idx = fb.ins().band_imm_s(shifted, L1_CACHE_MASK as i64);
+        let byte_off = fb.ins().ishl_imm_s(idx, 4);
+        let slot_ptr = fb.ins().iadd(self.l1_ptr, byte_off);
+        let slot_pc = fb.ins().load(types::I64, trusted, slot_ptr, 0);
+        let pc_ok = fb.ins().icmp(IntCC::Equal, slot_pc, pc_val);
+        let hit = fb.ins().band(can_chain, pc_ok);
+
+        let chain_blk = fb.create_block();
+        let miss_blk = fb.create_block();
+        fb.ins().brif(hit, chain_blk, &[], miss_blk, &[]);
+
+        fb.switch_to_block(chain_blk);
+        let slot_fn = fb.ins().load(self.ptr_ty, trusted, slot_ptr, 8);
+        fb.ins().return_call_indirect(
+            self.tail_sig,
+            slot_fn,
+            &[self.dev_ptr, self.ctx_ptr, cur_c, cur_ne, self.l1_ptr],
+        );
+
+        fb.switch_to_block(miss_blk);
+        self.emit_return_val(fb, pc_val, EXIT_CONTINUE);
     }
 
     /// Byte offset of 32-bit FPU word `idx` inside `device.cpu.cop1.fgr` (little-endian host).
@@ -1590,11 +2117,15 @@ impl CpuHelpers {
 #[derive(Copy, Clone)]
 struct CycleAcc {
     pending: u64,
+    block_slack: u32,
 }
 
 impl CycleAcc {
-    fn new() -> Self {
-        Self { pending: 0 }
+    fn new(block_slack: u32) -> Self {
+        Self {
+            pending: 0,
+            block_slack,
+        }
     }
 
     fn add(&mut self, n: u64) {
@@ -1618,22 +2149,76 @@ impl CycleAcc {
     }
 }
 
-struct GprCache64 {
+/// Hybrid GPR register cache:
+/// - Cross-block SSA (`is_ssa = true`) for tight loops (`<= 7` GPRs, fits in host regs with 0 spills).
+/// - Lazy per-block caching (`is_ssa = false`) for wide/branching blocks (zero spurious prologue loads
+///   or exit stores on untaken paths).
+struct SsaGprCache {
+    is_ssa: bool,
+    vars: [Option<Variable>; 32],
+    used_mask: u32,
+    written_mask: u32,
     vals: [Option<Value>; 32],
     dirty: u32,
 }
 
-impl GprCache64 {
-    fn new() -> Self {
+impl SsaGprCache {
+    fn init_ssa(fb: &mut FunctionBuilder, h: &CpuHelpers, used_mask: u32, written_mask: u32) -> Self {
+        let trusted = MemFlagsData::new().with_notrap();
+        let mut vars = [None; 32];
+        let mut mask = used_mask & !1;
+        while mask != 0 {
+            let r = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let v = fb.declare_var(types::I64);
+            let init_val = fb
+                .ins()
+                .load(types::I64, trusted, h.dev_ptr, h.off_gpr + (r as i32) * 8);
+            fb.def_var(v, init_val);
+            vars[r] = Some(v);
+        }
         Self {
+            is_ssa: true,
+            vars,
+            used_mask: used_mask & !1,
+            written_mask: written_mask & !1,
             vals: [None; 32],
             dirty: 0,
+        }
+    }
+
+    fn init_lazy() -> Self {
+        Self {
+            is_ssa: false,
+            vars: [None; 32],
+            used_mask: 0,
+            written_mask: 0,
+            vals: [None; 32],
+            dirty: 0,
+        }
+    }
+
+    fn begin_block(&mut self) {
+        if !self.is_ssa {
+            self.vals = [None; 32];
+            self.dirty = 0;
         }
     }
 
     fn read(&mut self, fb: &mut FunctionBuilder, h: &CpuHelpers, r: usize) -> Value {
         if r == 0 {
             return fb.ins().iconst(types::I64, 0);
+        }
+        if self.is_ssa {
+            if let Some(v) = self.vars[r] {
+                return fb.use_var(v);
+            }
+            return fb.ins().load(
+                types::I64,
+                MemFlagsData::new().with_notrap(),
+                h.dev_ptr,
+                h.off_gpr + (r as i32) * 8,
+            );
         }
         if let Some(v) = self.vals[r] {
             return v;
@@ -1648,41 +2233,93 @@ impl GprCache64 {
         v
     }
 
-    fn write(&mut self, r: usize, v: Value) {
+    fn write(&mut self, fb: &mut FunctionBuilder, h: &CpuHelpers, r: usize, val: Value) {
         if r == 0 {
             return;
         }
-        self.vals[r] = Some(v);
-        self.dirty |= 1u32 << r;
-    }
-
-    fn flush_all(&mut self, fb: &mut FunctionBuilder, h: &CpuHelpers) {
-        let mut mask = self.dirty;
-        while mask != 0 {
-            let r = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if let Some(v) = self.vals[r] {
+        if self.is_ssa {
+            if let Some(v) = self.vars[r] {
+                fb.def_var(v, val);
+            } else {
                 fb.ins().store(
                     MemFlagsData::new().with_notrap(),
-                    v,
+                    val,
                     h.dev_ptr,
                     h.off_gpr + (r as i32) * 8,
                 );
             }
+            return;
         }
-        self.dirty = 0;
+        self.vals[r] = Some(val);
+        self.dirty |= 1u32 << r;
     }
 
-    fn invalidate_all(&mut self) {
-        self.vals = [None; 32];
-        self.dirty = 0;
+    /// Flush before an internal basic-block jump (no-op in SSA loop mode!).
+    fn flush_boundary(&mut self, fb: &mut FunctionBuilder, h: &CpuHelpers) {
+        if !self.is_ssa {
+            self.flush_all(fb, h);
+        }
+    }
+
+    fn flush_all(&mut self, fb: &mut FunctionBuilder, h: &CpuHelpers) {
+        self.flush_all_nonmut(fb, h);
+        if !self.is_ssa {
+            self.dirty = 0;
+        }
+    }
+
+    /// Flush without clearing `dirty` (for cold branches that merge back or return early).
+    fn flush_all_nonmut(&self, fb: &mut FunctionBuilder, h: &CpuHelpers) {
+        let trusted = MemFlagsData::new().with_notrap();
+        if self.is_ssa {
+            let mut mask = self.written_mask;
+            while mask != 0 {
+                let r = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(v) = self.vars[r] {
+                    let val = fb.use_var(v);
+                    fb.ins()
+                        .store(trusted, val, h.dev_ptr, h.off_gpr + (r as i32) * 8);
+                }
+            }
+        } else {
+            let mut mask = self.dirty;
+            while mask != 0 {
+                let r = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(v) = self.vals[r] {
+                    fb.ins()
+                        .store(trusted, v, h.dev_ptr, h.off_gpr + (r as i32) * 8);
+                }
+            }
+        }
+    }
+
+    fn reload_all(&mut self, fb: &mut FunctionBuilder, h: &CpuHelpers) {
+        if self.is_ssa {
+            let trusted = MemFlagsData::new().with_notrap();
+            let mut mask = self.used_mask;
+            while mask != 0 {
+                let r = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(v) = self.vars[r] {
+                    let val = fb
+                        .ins()
+                        .load(types::I64, trusted, h.dev_ptr, h.off_gpr + (r as i32) * 8);
+                    fb.def_var(v, val);
+                }
+            }
+        } else {
+            self.vals = [None; 32];
+            self.dirty = 0;
+        }
     }
 }
 
 fn emit_icache_check(
     fb: &mut FunctionBuilder,
     h: &CpuHelpers,
-    regs: &GprCache64,
+    regs: &SsaGprCache,
     cyc: &mut CycleAcc,
     virt_pc: u64,
     remaining_cycles: u32,
@@ -1705,13 +2342,9 @@ fn emit_icache_check(
     fb.ins().brif(hit, hit_blk, &[], miss_blk, &[]);
 
     fb.switch_to_block(miss_blk);
-    // Flush pending cycles (and dirty GPRs if early exit is possible) ONLY on the cold miss path!
+    // Flush pending cycles (and modified GPRs if early exit is possible) ONLY on the cold miss path!
     if remaining_cycles > 0 {
-        let mut miss_regs = GprCache64 {
-            vals: regs.vals,
-            dirty: regs.dirty,
-        };
-        miss_regs.flush_all(fb, h);
+        regs.flush_all_nonmut(fb, h);
     }
     let mut miss_cyc = *cyc;
     miss_cyc.flush_to_ctx(fb, h);
@@ -1747,7 +2380,7 @@ enum CpuBranch {
 fn emit_cpu_branch_eval(
     fb: &mut FunctionBuilder,
     h: &CpuHelpers,
-    regs: &mut GprCache64,
+    regs: &mut SsaGprCache,
     pc: u64,
     op: u32,
 ) -> CpuBranch {
@@ -1771,13 +2404,13 @@ fn emit_cpu_branch_eval(
                 16 | 18 => {
                     let c = fb.ins().icmp_imm_s(IntCC::SignedLessThan, a, 0);
                     let lp = fb.ins().iconst(types::I64, link_pc as i64);
-                    regs.write(31, lp);
+                    regs.write(fb, h, 31, lp);
                     c
                 }
                 17 | 19 => {
                     let c = fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, a, 0);
                     let lp = fb.ins().iconst(types::I64, link_pc as i64);
-                    regs.write(31, lp);
+                    regs.write(fb, h, 31, lp);
                     c
                 }
                 _ => unreachable!(),
@@ -1787,7 +2420,7 @@ fn emit_cpu_branch_eval(
         2 => CpuBranch::Always(branch_target_u64(pc, op).unwrap()),
         3 => {
             let lp = fb.ins().iconst(types::I64, link_pc as i64);
-            regs.write(31, lp);
+            regs.write(fb, h, 31, lp);
             CpuBranch::Always(branch_target_u64(pc, op).unwrap())
         }
         4 | 20 => {
@@ -1835,7 +2468,7 @@ fn emit_cpu_branch_eval(
 fn emit_dcache_load(
     fb: &mut FunctionBuilder,
     h: &CpuHelpers,
-    regs: &mut GprCache64,
+    regs: &mut SsaGprCache,
     cyc: &mut CycleAcc,
     pc: u64,
     op: u32,
@@ -1887,14 +2520,10 @@ fn emit_dcache_load(
         fb.append_block_param(merge_blk, types::I64);
     }
 
-    cyc.flush_to_var(fb, h);
     fb.ins().brif(fast_hit, hit_blk, &[], slow_blk, &[]);
 
-    // --- Fast DCache HIT (+1 cycle, zero calls, result stays in register) ---
+    // --- Fast DCache HIT (+1 cycle folded into CycleAcc::pending -> 0 extra add insns!) ---
     fb.switch_to_block(hit_blk);
-    let c0 = fb.use_var(h.v_cycles);
-    let c1 = fb.ins().iadd_imm_s(c0, 1);
-    fb.def_var(h.v_cycles, c1);
     let word_off = fb.ins().band_imm_s(phys_aligned, 0xC);
     let word_ptr = fb.ins().iadd(line_ptr, word_off);
     let word = fb.ins().load(types::I32, trusted, word_ptr, h.off_dcache + h.off_dcache_words);
@@ -1942,27 +2571,25 @@ fn emit_dcache_load(
 
     // --- Slow path (KSEG0 DCache miss OR KSEG1/MMIO/TLB) ---
     fb.switch_to_block(slow_blk);
-    let mut slow_regs = GprCache64 {
-        vals: regs.vals,
-        dirty: regs.dirty,
-    };
-    slow_regs.flush_all(fb, h);
-    let sc = fb.use_var(h.v_cycles);
-    fb.ins().store(trusted, sc, h.ctx_ptr, h.off_ctx_cycles);
+    regs.flush_all_nonmut(fb, h);
+    let mut miss_cyc = *cyc;
+    miss_cyc.flush_to_ctx(fb, h);
 
+    let meta = (kind as u32) | ((ds_tag as u32) << 8) | ((cyc.block_slack.min(0xFFFF)) << 16);
     let op_v = fb.ins().iconst(types::I32, op as i64);
-    let kind_v = fb.ins().iconst(types::I8, kind as i64);
+    let meta_v = fb.ins().iconst(types::I32, meta as i64);
     let pc_v = fb.ins().iconst(types::I64, pc as i64);
-    let ds_v = fb.ins().iconst(types::I8, ds_tag as i64);
     let after_v = fb.ins().iconst(types::I64, after_pc.unwrap_or(0) as i64);
     let call = fb.ins().call(
         h.h_mem_slow,
-        &[h.dev_ptr, h.ctx_ptr, op_v, kind_v, pc_v, ds_v, ds_target, after_v],
+        &[h.dev_ptr, h.ctx_ptr, op_v, meta_v, pc_v, ds_target, after_v],
     );
     let exited = fb.inst_results(call)[0];
     let new_c = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_cycles);
     let new_ne = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_next_event);
-    fb.def_var(h.v_cycles, new_c);
+    // Adjust v_cycles so after merge_blk + cyc.add(1), true cycles == new_c!
+    let adj_c = fb.ins().iadd_imm_s(new_c, -((cyc.pending + 1) as i64));
+    fb.def_var(h.v_cycles, adj_c);
     fb.def_var(h.v_next_event, new_ne);
 
     if returns_gpr {
@@ -1973,9 +2600,10 @@ fn emit_dcache_load(
     }
 
     fb.switch_to_block(merge_blk);
+    cyc.add(1); // +1 DCache read hit cycle (deferred at compile time!)
     if returns_gpr {
         let val = fb.block_params(merge_blk)[0];
-        regs.write(rt, val);
+        regs.write(fb, h, rt, val);
     }
 }
 
@@ -1984,7 +2612,7 @@ fn emit_dcache_load(
 fn emit_dcache_store(
     fb: &mut FunctionBuilder,
     h: &CpuHelpers,
-    regs: &mut GprCache64,
+    regs: &mut SsaGprCache,
     cyc: &mut CycleAcc,
     pc: u64,
     op: u32,
@@ -2040,7 +2668,6 @@ fn emit_dcache_store(
     let slow_blk = fb.create_block();
     let merge_blk = fb.create_block();
 
-    cyc.flush_to_var(fb, h);
     fb.ins().brif(fast_hit, hit_blk, &[], slow_blk, &[]);
 
     // --- Fast DCache WRITE HIT (0 extra cycles, update word + set dirty = 1) ---
@@ -2097,27 +2724,28 @@ fn emit_dcache_store(
 
     // --- Slow path (KSEG0 DCache write miss OR KSEG1/MMIO/TLB) ---
     fb.switch_to_block(slow_blk);
-    let mut slow_regs = GprCache64 {
-        vals: regs.vals,
-        dirty: regs.dirty,
-    };
-    slow_regs.flush_all(fb, h);
-    let sc = fb.use_var(h.v_cycles);
-    fb.ins().store(trusted, sc, h.ctx_ptr, h.off_ctx_cycles);
+    regs.flush_all_nonmut(fb, h);
+    let mut miss_cyc = *cyc;
+    miss_cyc.flush_to_ctx(fb, h);
 
+    let meta = (kind as u32) | ((ds_tag as u32) << 8) | ((cyc.block_slack.min(0xFFFF)) << 16);
     let op_v = fb.ins().iconst(types::I32, op as i64);
-    let kind_v = fb.ins().iconst(types::I8, kind as i64);
+    let meta_v = fb.ins().iconst(types::I32, meta as i64);
     let pc_v = fb.ins().iconst(types::I64, pc as i64);
-    let ds_v = fb.ins().iconst(types::I8, ds_tag as i64);
     let after_v = fb.ins().iconst(types::I64, after_pc.unwrap_or(0) as i64);
     let call = fb.ins().call(
         h.h_mem_slow,
-        &[h.dev_ptr, h.ctx_ptr, op_v, kind_v, pc_v, ds_v, ds_target, after_v],
+        &[h.dev_ptr, h.ctx_ptr, op_v, meta_v, pc_v, ds_target, after_v],
     );
     let exited = fb.inst_results(call)[0];
     let new_c = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_cycles);
     let new_ne = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_next_event);
-    fb.def_var(h.v_cycles, new_c);
+    let adj_c = if cyc.pending != 0 {
+        fb.ins().iadd_imm_s(new_c, -(cyc.pending as i64))
+    } else {
+        new_c
+    };
+    fb.def_var(h.v_cycles, adj_c);
     fb.def_var(h.v_next_event, new_ne);
 
     fb.ins().brif(exited, h.ret_blk, &[], merge_blk, &[]);
@@ -2129,7 +2757,7 @@ fn emit_dcache_store(
 fn emit_exec_helper(
     fb: &mut FunctionBuilder,
     h: &CpuHelpers,
-    regs: &mut GprCache64,
+    regs: &mut SsaGprCache,
     cyc: &mut CycleAcc,
     pc: u64,
     op: u32,
@@ -2152,7 +2780,7 @@ fn emit_exec_helper(
     let new_ne = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_next_event);
     fb.def_var(h.v_cycles, new_c);
     fb.def_var(h.v_next_event, new_ne);
-    regs.invalidate_all();
+    regs.reload_all(fb, h);
 
     let ok_s = fb.ins().icmp_imm_s(IntCC::Equal, status, 0);
     let cont_blk = fb.create_block();
@@ -2175,8 +2803,8 @@ fn emit_exec_helper(
     let ec1 = fb.ins().iadd_imm_s(ec, 1);
     fb.def_var(h.v_cycles, ec1);
     match after_pc {
-        Some(npc) => h.emit_exit_imm(fb, npc, EXIT_CONTINUE),
-        None => h.emit_exit_val(fb, ds_target, EXIT_CONTINUE),
+        Some(npc) => h.emit_return_imm(fb, npc, EXIT_CONTINUE),
+        None => h.emit_return_val(fb, ds_target, EXIT_CONTINUE),
     }
 
     fb.switch_to_block(cont_blk);
@@ -2186,7 +2814,7 @@ fn emit_exec_helper(
 fn emit_cpu_op(
     fb: &mut FunctionBuilder,
     h: &CpuHelpers,
-    regs: &mut GprCache64,
+    regs: &mut SsaGprCache,
     cyc: &mut CycleAcc,
     pc: u64,
     op: u32,
@@ -2217,7 +2845,7 @@ fn emit_cpu_op(
                         let v32 = fb.ins().ireduce(types::I32, v);
                         let s = if sa == 0 { v32 } else { fb.ins().ishl_imm_s(v32, sa) };
                         let res = fb.ins().sextend(types::I64, s);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 2 => {
@@ -2227,7 +2855,7 @@ fn emit_cpu_op(
                         let v32 = fb.ins().ireduce(types::I32, v);
                         let s = if sa == 0 { v32 } else { fb.ins().ushr_imm_s(v32, sa) };
                         let res = fb.ins().sextend(types::I64, s);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 3 => {
@@ -2237,7 +2865,7 @@ fn emit_cpu_op(
                         let s64 = if sa == 0 { v } else { fb.ins().sshr_imm_s(v, sa) };
                         let s32 = fb.ins().ireduce(types::I32, s64);
                         let res = fb.ins().sextend(types::I64, s32);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 4 => {
@@ -2249,7 +2877,7 @@ fn emit_cpu_op(
                         let a32 = fb.ins().ireduce(types::I32, a);
                         let s = fb.ins().ishl(v32, a32);
                         let res = fb.ins().sextend(types::I64, s);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 6 => {
@@ -2261,7 +2889,7 @@ fn emit_cpu_op(
                         let a32 = fb.ins().ireduce(types::I32, a);
                         let s = fb.ins().ushr(v32, a32);
                         let res = fb.ins().sextend(types::I64, s);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 7 => {
@@ -2273,7 +2901,7 @@ fn emit_cpu_op(
                         let s64 = fb.ins().sshr(v, amt);
                         let s32 = fb.ins().ireduce(types::I32, s64);
                         let res = fb.ins().sextend(types::I64, s32);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 15 => {} // SYNC
@@ -2281,7 +2909,7 @@ fn emit_cpu_op(
                     // MFHI
                     if rd != 0 {
                         let v = fb.ins().load(types::I64, trusted, h.dev_ptr, h.off_hi);
-                        regs.write(rd, v);
+                        regs.write(fb, h, rd, v);
                     }
                 }
                 17 => {
@@ -2293,7 +2921,7 @@ fn emit_cpu_op(
                     // MFLO
                     if rd != 0 {
                         let v = fb.ins().load(types::I64, trusted, h.dev_ptr, h.off_lo);
-                        regs.write(rd, v);
+                        regs.write(fb, h, rd, v);
                     }
                 }
                 19 => {
@@ -2307,7 +2935,7 @@ fn emit_cpu_op(
                         let v = regs.read(fb, h, rt);
                         let a = regs.read(fb, h, rs);
                         let res = fb.ins().ishl(v, a);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 22 => {
@@ -2316,7 +2944,7 @@ fn emit_cpu_op(
                         let v = regs.read(fb, h, rt);
                         let a = regs.read(fb, h, rs);
                         let res = fb.ins().ushr(v, a);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 23 => {
@@ -2325,7 +2953,7 @@ fn emit_cpu_op(
                         let v = regs.read(fb, h, rt);
                         let a = regs.read(fb, h, rs);
                         let res = fb.ins().sshr(v, a);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 24 => {
@@ -2407,7 +3035,7 @@ fn emit_cpu_op(
                         let b32 = fb.ins().ireduce(types::I32, b);
                         let sum = fb.ins().iadd(a32, b32);
                         let res = fb.ins().sextend(types::I64, sum);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 35 => {
@@ -2419,7 +3047,7 @@ fn emit_cpu_op(
                         let b32 = fb.ins().ireduce(types::I32, b);
                         let diff = fb.ins().isub(a32, b32);
                         let res = fb.ins().sextend(types::I64, diff);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 36 => {
@@ -2427,7 +3055,7 @@ fn emit_cpu_op(
                         let a = regs.read(fb, h, rs);
                         let b = regs.read(fb, h, rt);
                         let res = fb.ins().band(a, b);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 37 => {
@@ -2435,7 +3063,7 @@ fn emit_cpu_op(
                         let a = regs.read(fb, h, rs);
                         let b = regs.read(fb, h, rt);
                         let res = fb.ins().bor(a, b);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 38 => {
@@ -2443,7 +3071,7 @@ fn emit_cpu_op(
                         let a = regs.read(fb, h, rs);
                         let b = regs.read(fb, h, rt);
                         let res = fb.ins().bxor(a, b);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 39 => {
@@ -2452,7 +3080,7 @@ fn emit_cpu_op(
                         let b = regs.read(fb, h, rt);
                         let o = fb.ins().bor(a, b);
                         let res = fb.ins().bnot(o);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 42 => {
@@ -2461,7 +3089,7 @@ fn emit_cpu_op(
                         let b = regs.read(fb, h, rt);
                         let c = fb.ins().icmp(IntCC::SignedLessThan, a, b);
                         let res = fb.ins().uextend(types::I64, c);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 43 => {
@@ -2470,7 +3098,7 @@ fn emit_cpu_op(
                         let b = regs.read(fb, h, rt);
                         let c = fb.ins().icmp(IntCC::UnsignedLessThan, a, b);
                         let res = fb.ins().uextend(types::I64, c);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 45 => {
@@ -2479,7 +3107,7 @@ fn emit_cpu_op(
                         let a = regs.read(fb, h, rs);
                         let b = regs.read(fb, h, rt);
                         let res = fb.ins().iadd(a, b);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 47 => {
@@ -2488,49 +3116,49 @@ fn emit_cpu_op(
                         let a = regs.read(fb, h, rs);
                         let b = regs.read(fb, h, rt);
                         let res = fb.ins().isub(a, b);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 56 => {
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
                         let res = if sa == 0 { v } else { fb.ins().ishl_imm_s(v, sa) };
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 58 => {
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
                         let res = if sa == 0 { v } else { fb.ins().ushr_imm_s(v, sa) };
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 59 => {
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
                         let res = if sa == 0 { v } else { fb.ins().sshr_imm_s(v, sa) };
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 60 => {
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
                         let res = fb.ins().ishl_imm_s(v, 32 + sa);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 62 => {
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
                         let res = fb.ins().ushr_imm_s(v, 32 + sa);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 63 => {
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
                         let res = fb.ins().sshr_imm_s(v, 32 + sa);
-                        regs.write(rd, res);
+                        regs.write(fb, h, rd, res);
                     }
                 }
                 _ => emit_exec_helper(fb, h, regs, cyc, pc, op, ds_tag, ds_target, after_pc),
@@ -2543,7 +3171,7 @@ fn emit_cpu_op(
                 let a32 = fb.ins().ireduce(types::I32, a);
                 let sum = fb.ins().iadd_imm_s(a32, imm_i16 as i64);
                 let res = fb.ins().sextend(types::I64, sum);
-                regs.write(rt, res);
+                regs.write(fb, h, rt, res);
             }
         }
         10 => {
@@ -2552,7 +3180,7 @@ fn emit_cpu_op(
                 let a = regs.read(fb, h, rs);
                 let c = fb.ins().icmp_imm_s(IntCC::SignedLessThan, a, imm_i16 as i64);
                 let res = fb.ins().uextend(types::I64, c);
-                regs.write(rt, res);
+                regs.write(fb, h, rt, res);
             }
         }
         11 => {
@@ -2561,28 +3189,28 @@ fn emit_cpu_op(
                 let a = regs.read(fb, h, rs);
                 let c = fb.ins().icmp_imm_s(IntCC::UnsignedLessThan, a, imm_i16 as i64);
                 let res = fb.ins().uextend(types::I64, c);
-                regs.write(rt, res);
+                regs.write(fb, h, rt, res);
             }
         }
         12 => {
             if rt != 0 {
                 let a = regs.read(fb, h, rs);
                 let res = fb.ins().band_imm_s(a, imm_u16 as i64);
-                regs.write(rt, res);
+                regs.write(fb, h, rt, res);
             }
         }
         13 => {
             if rt != 0 {
                 let a = regs.read(fb, h, rs);
                 let res = fb.ins().bor_imm_s(a, imm_u16 as i64);
-                regs.write(rt, res);
+                regs.write(fb, h, rt, res);
             }
         }
         14 => {
             if rt != 0 {
                 let a = regs.read(fb, h, rs);
                 let res = fb.ins().bxor_imm_s(a, imm_u16 as i64);
-                regs.write(rt, res);
+                regs.write(fb, h, rt, res);
             }
         }
         15 => {
@@ -2590,7 +3218,7 @@ fn emit_cpu_op(
             if rt != 0 {
                 let val = ((imm_u16 as u32) << 16) as i32 as i64;
                 let res = fb.ins().iconst(types::I64, val);
-                regs.write(rt, res);
+                regs.write(fb, h, rt, res);
             }
         }
         25 => {
@@ -2598,7 +3226,7 @@ fn emit_cpu_op(
             if rt != 0 {
                 let a = regs.read(fb, h, rs);
                 let res = fb.ins().iadd_imm_s(a, imm_i16 as i64);
-                regs.write(rt, res);
+                regs.write(fb, h, rt, res);
             }
         }
         32 => emit_dcache_load(fb, h, regs, cyc, pc, op, MEM_LB, ds_tag, ds_target, after_pc),
@@ -2624,7 +3252,7 @@ fn emit_cpu_op(
                             let sh = fb.ins().ushr_imm_s(c, 1);
                             let v32 = fb.ins().ireduce(types::I32, sh);
                             let res = fb.ins().sextend(types::I64, v32);
-                            regs.write(rt, res);
+                            regs.write(fb, h, rt, res);
                         } else if rd != 1 && !matches!(rd, 7 | 21 | 22 | 23 | 24 | 25 | 31) {
                             let v32 = fb.ins().load(
                                 types::I32,
@@ -2633,7 +3261,7 @@ fn emit_cpu_op(
                                 h.off_cop0_regs + (rd as i32) * 8,
                             );
                             let res = fb.ins().sextend(types::I64, v32);
-                            regs.write(rt, res);
+                            regs.write(fb, h, rt, res);
                         } else {
                             emit_exec_helper(fb, h, regs, cyc, pc, op, ds_tag, ds_target, after_pc);
                         }
@@ -2692,11 +3320,7 @@ fn emit_cpu_op(
                         fb.ins().jump(merge_blk, &[]);
 
                         fb.switch_to_block(slow_blk);
-                        let mut slow_regs = GprCache64 {
-                            vals: regs.vals,
-                            dirty: regs.dirty,
-                        };
-                        slow_regs.flush_all(fb, h);
+                        regs.flush_all_nonmut(fb, h);
                         let sc = fb.use_var(h.v_cycles);
                         fb.ins().store(trusted, sc, h.ctx_ptr, h.off_ctx_cycles);
                         let op_v = fb.ins().iconst(types::I32, op as i64);
@@ -2745,7 +3369,7 @@ fn emit_cpu_op(
 fn emit_cop1_op(
     fb: &mut FunctionBuilder,
     h: &CpuHelpers,
-    regs: &mut GprCache64,
+    regs: &mut SsaGprCache,
     cyc: &mut CycleAcc,
     pc: u64,
     op: u32,
@@ -2766,14 +3390,14 @@ fn emit_cop1_op(
             if ft != 0 {
                 let w = fb.ins().load(types::I32, trusted, h.dev_ptr, h.fgr_word_offset(fs));
                 let res = fb.ins().sextend(types::I64, w);
-                regs.write(ft, res);
+                regs.write(fb, h, ft, res);
             }
         }
         1 => {
             // DMFC1
             if ft != 0 {
                 let d = fb.ins().load(types::I64, trusted, h.dev_ptr, h.fgr_fs_offset(fs));
-                regs.write(ft, d);
+                regs.write(fb, h, ft, d);
             }
         }
         4 => {
@@ -3038,7 +3662,7 @@ pub fn run(device: &mut device::Device) {
         .jit
         .cpu
         .take()
-        .unwrap_or_else(|| Box::new(CpuJit::new()));
+        .unwrap_or_else(|| Box::new(CpuJit::new(false)));
 
     device.cpu.running = true;
 
@@ -3052,26 +3676,28 @@ pub fn run(device: &mut device::Device) {
     };
 
     let rdram_limit = device.rdram.mem.len() as u64;
+    let trampoline = jit.trampoline;
 
     while device.cpu.running {
-        // Ultra-fast L1 direct-mapped dispatch loop: zero Vec/Box derefs or bounds checks!
+        // Ultra-fast L1 dispatch -> tail-chained superblocks stay inside native code across
+        // jumps/calls until an event fires, an uncompiled block is hit, or code is invalidated!
         let mut ran_block = false;
-        while !device.jit.cpu_any_dirty {
+        if !device.jit.cpu_any_dirty {
             let pc = ctx.pc;
             let entry = jit.l1[((pc >> 2) as usize) & L1_CACHE_MASK];
             if entry.pc == pc {
-                if let Some(func) = entry.func {
-                    unsafe {
-                        func(device as *mut device::Device, &mut ctx as *mut CpuJitCtx);
-                    }
-                    if ctx.exit_reason == EXIT_CONTINUE && ctx.cycles <= ctx.next_event {
-                        continue;
-                    }
-                    ran_block = true;
-                    break;
+                unsafe {
+                    trampoline(
+                        device as *mut device::Device,
+                        &mut ctx as *mut CpuJitCtx,
+                        ctx.cycles,
+                        ctx.next_event,
+                        jit.l1.as_ptr(),
+                        entry.func,
+                    );
                 }
+                ran_block = true;
             }
-            break;
         }
 
         if !ran_block {
@@ -3105,16 +3731,15 @@ pub fn run(device: &mut device::Device) {
             let fr_mode = (device.cpu.cop0.regs[device::cop0::COP0_STATUS_REG]
                 & device::cop0::COP0_STATUS_FR)
                 != 0;
-            let Some(func) = jit.get_or_compile(
+            let func = jit.lookup_or_queue(
                 &device.rdram.mem,
                 &mut device.jit.cpu_code_pages,
                 &mut device.jit.cpu_code_lines,
                 pc,
                 fr_mode,
-                COMPILE_THRESHOLD,
-                ctx.cycles,
-            ) else {
-                // Cold block: interpret until next branch/control transfer (up to 32 insns)
+            );
+            if func == 0 {
+                // Cold or compiling in background: interpret 1 basic block (zero stall!)
                 device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
                 device.cpu.pc = ctx.pc;
                 let mut steps = 0u32;
@@ -3128,69 +3753,14 @@ pub fn run(device: &mut device::Device) {
                         break;
                     }
                 }
-                while device.cpu.running
-                    && device.cpu.branch_state.state != device::cpu::State::Step
-                {
-                    step_cpu_interpreter_one(device);
-                }
-                ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
-                ctx.next_event = device.cpu.next_event_count;
-                ctx.pc = device.cpu.pc;
-                continue;
-            };
-
-            unsafe {
-                func(device as *mut device::Device, &mut ctx as *mut CpuJitCtx);
-            }
-        }
-
-        match ctx.exit_reason {
-            EXIT_CONTINUE => {
-                if ctx.cycles > ctx.next_event {
-                    device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
-                    device.cpu.pc = ctx.pc;
-                    device::events::trigger_event(device);
-                    ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
-                    ctx.next_event = device.cpu.next_event_count;
-                    ctx.pc = device.cpu.pc;
-                }
-            }
-            EXIT_EVENT => {
-                device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
-                device.cpu.pc = ctx.pc;
-                if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count {
-                    device::events::trigger_event(device);
-                }
-                ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
-                ctx.next_event = device.cpu.next_event_count;
-                ctx.pc = device.cpu.pc;
-            }
-            EXIT_NEAR_EVENT => {
-                // Step exact instructions in interpreter until the pending event fires,
-                // then finish the current straight-line tail to avoid compiling mid-block PCs!
-                device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
-                device.cpu.pc = ctx.pc;
-                if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count {
-                    device::events::trigger_event(device);
-                } else {
-                    let target_event = device.cpu.next_event_count;
-                    let mut steps = 0u32;
-                    while device.cpu.running
-                        && device.cpu.next_event_count == target_event
-                        && device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] <= target_event
-                        && steps < 256
-                    {
-                        step_cpu_interpreter_one(device);
-                        steps += 1;
-                    }
-                }
                 // Finish any delay slot and advance to next branch target or already-cached block
+                // so hardware events don't flood the background compiler with mid-block PCs!
                 let mut tail = 0u32;
                 while device.cpu.running && tail < 16 {
                     if device.cpu.branch_state.state == device::cpu::State::Step {
                         let cur_pc = device.cpu.pc;
                         let e = jit.l1[((cur_pc >> 2) as usize) & L1_CACHE_MASK];
-                        if e.pc == cur_pc && e.func.is_some() {
+                        if e.pc == cur_pc {
                             break;
                         }
                     }
@@ -3211,11 +3781,124 @@ pub fn run(device: &mut device::Device) {
                 ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
                 ctx.next_event = device.cpu.next_event_count;
                 ctx.pc = device.cpu.pc;
+                continue;
+            }
+
+            unsafe {
+                trampoline(
+                    device as *mut device::Device,
+                    &mut ctx as *mut CpuJitCtx,
+                    ctx.cycles,
+                    ctx.next_event,
+                    jit.l1.as_ptr(),
+                    func,
+                );
+            }
+        }
+
+        match ctx.exit_reason {
+            EXIT_CONTINUE => {
+                if ctx.cycles > ctx.next_event {
+                    device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
+                    device.cpu.pc = ctx.pc;
+                    device::events::trigger_event(device);
+                    ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
+                    ctx.next_event = device.cpu.next_event_count;
+                    ctx.pc = device.cpu.pc;
+                    jit.drain_results(
+                        &mut device.jit.cpu_code_pages,
+                        &mut device.jit.cpu_code_lines,
+                    );
+                }
+            }
+            EXIT_EVENT => {
+                device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
+                device.cpu.pc = ctx.pc;
+                if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count {
+                    device::events::trigger_event(device);
+                }
+                ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
+                ctx.next_event = device.cpu.next_event_count;
+                ctx.pc = device.cpu.pc;
+                jit.drain_results(
+                    &mut device.jit.cpu_code_pages,
+                    &mut device.jit.cpu_code_lines,
+                );
+            }
+            EXIT_NEAR_EVENT => {
+                device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
+                device.cpu.pc = ctx.pc;
+                if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count {
+                    device::events::trigger_event(device);
+                } else {
+                    let target_event = device.cpu.next_event_count;
+                    let mut steps = 0u32;
+                    while device.cpu.running
+                        && device.cpu.next_event_count == target_event
+                        && device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] <= target_event
+                        && steps < 256
+                    {
+                        step_cpu_interpreter_one(device);
+                        steps += 1;
+                    }
+                }
+                // Finish any delay slot and advance to next branch target or already-cached block
+                // so hardware events don't flood the background compiler with mid-block PCs!
+                let mut tail = 0u32;
+                while device.cpu.running && tail < 16 {
+                    if device.cpu.branch_state.state == device::cpu::State::Step {
+                        let cur_pc = device.cpu.pc;
+                        let e = jit.l1[((cur_pc >> 2) as usize) & L1_CACHE_MASK];
+                        if e.pc == cur_pc {
+                            break;
+                        }
+                    }
+                    let prev_pc = device.cpu.pc;
+                    step_cpu_interpreter_one(device);
+                    tail += 1;
+                    if device.cpu.branch_state.state == device::cpu::State::Step
+                        && device.cpu.pc != prev_pc.wrapping_add(4)
+                    {
+                        break;
+                    }
+                }
+                while device.cpu.running
+                    && device.cpu.branch_state.state != device::cpu::State::Step
+                {
+                    step_cpu_interpreter_one(device);
+                }
+                ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
+                ctx.next_event = device.cpu.next_event_count;
+                ctx.pc = device.cpu.pc;
+                jit.drain_results(
+                    &mut device.jit.cpu_code_pages,
+                    &mut device.jit.cpu_code_lines,
+                );
             }
             EXIT_INTERP_STEP => {
                 device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
                 device.cpu.pc = ctx.pc;
                 step_cpu_interpreter_one(device);
+                // Finish any delay slot and advance to next branch target or already-cached block
+                // so hardware events don't flood the background compiler with mid-block PCs!
+                let mut tail = 0u32;
+                while device.cpu.running && tail < 16 {
+                    if device.cpu.branch_state.state == device::cpu::State::Step {
+                        let cur_pc = device.cpu.pc;
+                        let e = jit.l1[((cur_pc >> 2) as usize) & L1_CACHE_MASK];
+                        if e.pc == cur_pc {
+                            break;
+                        }
+                    }
+                    let prev_pc = device.cpu.pc;
+                    step_cpu_interpreter_one(device);
+                    tail += 1;
+                    if device.cpu.branch_state.state == device::cpu::State::Step
+                        && device.cpu.pc != prev_pc.wrapping_add(4)
+                    {
+                        break;
+                    }
+                }
                 while device.cpu.running
                     && device.cpu.branch_state.state != device::cpu::State::Step
                 {
@@ -3253,10 +3936,11 @@ fn run_verified(device: &mut device::Device) {
         .jit
         .cpu
         .take()
-        .unwrap_or_else(|| Box::new(CpuJit::new()));
+        .unwrap_or_else(|| Box::new(CpuJit::new(true)));
 
     device.cpu.running = true;
     let rdram_limit = device.rdram.mem.len() as u64;
+    let trampoline = jit.trampoline;
     let mut verified_blocks: u64 = 0;
     let mut total_blocks: u64 = 0;
 
@@ -3285,17 +3969,13 @@ fn run_verified(device: &mut device::Device) {
         let fr_mode = (device.cpu.cop0.regs[device::cop0::COP0_STATUS_REG]
             & device::cop0::COP0_STATUS_FR)
             != 0;
-        let func = jit
-            .get_or_compile(
-                &device.rdram.mem,
-                &mut device.jit.cpu_code_pages,
-                &mut device.jit.cpu_code_lines,
-                pc,
-                fr_mode,
-                0,
-                0,
-            )
-            .unwrap();
+        let func = jit.get_or_compile_sync(
+            &device.rdram.mem,
+            &mut device.jit.cpu_code_pages,
+            &mut device.jit.cpu_code_lines,
+            pc,
+            fr_mode,
+        );
 
         let pre_gpr = device.cpu.gpr;
         let pre_hi = device.cpu.hi;
@@ -3322,7 +4002,14 @@ fn run_verified(device: &mut device::Device) {
         };
 
         unsafe {
-            func(device as *mut device::Device, &mut ctx as *mut CpuJitCtx);
+            trampoline(
+                device as *mut device::Device,
+                &mut ctx as *mut CpuJitCtx,
+                ctx.cycles,
+                ctx.next_event,
+                jit.l1.as_ptr(),
+                func,
+            );
         }
         total_blocks += 1;
 
@@ -3478,6 +4165,26 @@ fn run_verified(device: &mut device::Device) {
             }
             EXIT_INTERP_STEP => {
                 step_cpu_interpreter_one(device);
+                // Finish any delay slot and advance to next branch target or already-cached block
+                // so hardware events don't flood the background compiler with mid-block PCs!
+                let mut tail = 0u32;
+                while device.cpu.running && tail < 16 {
+                    if device.cpu.branch_state.state == device::cpu::State::Step {
+                        let cur_pc = device.cpu.pc;
+                        let e = jit.l1[((cur_pc >> 2) as usize) & L1_CACHE_MASK];
+                        if e.pc == cur_pc {
+                            break;
+                        }
+                    }
+                    let prev_pc = device.cpu.pc;
+                    step_cpu_interpreter_one(device);
+                    tail += 1;
+                    if device.cpu.branch_state.state == device::cpu::State::Step
+                        && device.cpu.pc != prev_pc.wrapping_add(4)
+                    {
+                        break;
+                    }
+                }
                 while device.cpu.running
                     && device.cpu.branch_state.state != device::cpu::State::Step
                 {

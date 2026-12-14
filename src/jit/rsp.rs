@@ -1,7 +1,7 @@
 use crate::device;
 use crate::device::rsp_cpu::InstructionType;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Type, Value, types};
+use cranelift_codegen::ir::{AbiParam, ConstantData, InstBuilder, MemFlagsData, Type, Value, types};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
@@ -508,6 +508,13 @@ impl RspJit {
         }
 
         let off_gpr = offset_of!(device::Device, rsp.cpu.gpr) as i32;
+        let off_vpr = offset_of!(device::Device, rsp.cpu.vpr) as i32;
+        let off_acch = offset_of!(device::Device, rsp.cpu.acch) as i32;
+        let off_accm = offset_of!(device::Device, rsp.cpu.accm) as i32;
+        let off_accl = offset_of!(device::Device, rsp.cpu.accl) as i32;
+        let off_vcol = offset_of!(device::Device, rsp.cpu.vcol) as i32;
+        let off_vcoh = offset_of!(device::Device, rsp.cpu.vcoh) as i32;
+        let off_vccl = offset_of!(device::Device, rsp.cpu.vccl) as i32;
         let off_dmem = offset_of!(device::Device, rsp.mem) as i32;
         let off_ctx_cycles = offset_of!(RspJitCtx, cycles) as i32;
         let off_ctx_pc = offset_of!(RspJitCtx, pc) as i32;
@@ -552,6 +559,13 @@ impl RspJit {
             dev_ptr,
             ctx_ptr,
             off_gpr,
+            off_vpr,
+            off_acch,
+            off_accm,
+            off_accl,
+            off_vcol,
+            off_vcoh,
+            off_vccl,
             off_dmem,
             off_ctx_cycles,
             off_ctx_pc,
@@ -577,6 +591,7 @@ impl RspJit {
 
             let mut pipe = PipeTracker::new();
             let mut reg_cache = GprCache::new();
+            let mut vpr_cache = VprCache::new();
             let mut pc = start_pc;
 
             loop {
@@ -584,6 +599,7 @@ impl RspJit {
                 let op = insn.opcode;
 
                 if is_break(op) {
+                    vpr_cache.flush_all(&mut fb, &helpers);
                     reg_cache.flush_all(&mut fb, &helpers);
                     // rsp_cpu::run breaks before updating cycle_counter / pipeline state
                     pipe.flush(&mut fb, &helpers);
@@ -593,6 +609,7 @@ impl RspJit {
                 }
 
                 if is_cop0_op(op) {
+                    vpr_cache.flush_all(&mut fb, &helpers);
                     reg_cache.flush_all(&mut fb, &helpers);
                     pipe.flush(&mut fb, &helpers);
                     let pc_val = fb.ins().iconst(types::I32, pc as i64);
@@ -641,6 +658,7 @@ impl RspJit {
 
                     // Rare edge case: branch/cop0 in a delay slot -> defer to interpreter
                     if is_branch_or_jump(ds_op) || is_cop0_op(ds_op) {
+                        vpr_cache.flush_all(&mut fb, &helpers);
                         reg_cache.flush_all(&mut fb, &helpers);
                         pipe.flush(&mut fb, &helpers);
                         helpers.emit_exit(&mut fb, pc, EXIT_INTERP_STEP);
@@ -653,6 +671,7 @@ impl RspJit {
 
                     // 2. Emit delay slot instruction
                     if is_break(ds_op) {
+                        vpr_cache.flush_all(&mut fb, &helpers);
                         reg_cache.flush_all(&mut fb, &helpers);
                         // rsp_cpu::run breaks before updating cycle_counter / pipeline for break_
                         pipe.flush(&mut fb, &helpers);
@@ -673,14 +692,15 @@ impl RspJit {
                         break;
                     }
 
-                    emit_rsp_normal_op(&mut fb, &helpers, &mut reg_cache, ds_insn);
+                    emit_rsp_normal_op(&mut fb, &helpers, &mut reg_cache, &mut vpr_cache, ds_insn);
                     pipe.step(
                         &mut fb,
                         &helpers,
                         if is_vu_op(ds_op) { TY_VU } else { TY_SU },
                     );
 
-                    // 3. Flush GPR cache & cycle delta before control transfer
+                    // 3. Flush VPR/GPR cache & cycle delta before control transfer
+                    vpr_cache.flush_all(&mut fb, &helpers);
                     reg_cache.flush_all(&mut fb, &helpers);
                     pipe.flush_to_vars(&mut fb, &helpers);
 
@@ -711,11 +731,12 @@ impl RspJit {
                 }
 
                 // Normal straight-line instruction
-                emit_rsp_normal_op(&mut fb, &helpers, &mut reg_cache, insn);
+                emit_rsp_normal_op(&mut fb, &helpers, &mut reg_cache, &mut vpr_cache, insn);
                 pipe.step(&mut fb, &helpers, if is_vu_op(op) { TY_VU } else { TY_SU });
 
                 let next_pc = pc.wrapping_add(4) & 0xFFC;
                 if leaders.contains(&next_pc) {
+                    vpr_cache.flush_all(&mut fb, &helpers);
                     reg_cache.flush_all(&mut fb, &helpers);
                     pipe.flush_to_vars(&mut fb, &helpers);
                     fb.ins().jump(pc_blocks[&next_pc], &[]);
@@ -745,6 +766,13 @@ struct Helpers {
     dev_ptr: Value,
     ctx_ptr: Value,
     off_gpr: i32,
+    off_vpr: i32,
+    off_acch: i32,
+    off_accm: i32,
+    off_accl: i32,
+    off_vcol: i32,
+    off_vcoh: i32,
+    off_vccl: i32,
     off_dmem: i32,
     off_ctx_cycles: i32,
     off_ctx_pc: i32,
@@ -846,6 +874,710 @@ impl GprCache {
     fn invalidate_all(&mut self) {
         self.vals = [None; 32];
         self.dirty = 0;
+    }
+}
+
+/// Per-basic-block 128-bit SIMD register cache for RSP VPRs, 48-bit accumulators,
+/// and carry/compare flags (`I16X8`). Keeps hot MAC chains (`vmulf`/`vmacf`/`vmad*`)
+/// resident in XMM (x86-64) or NEON V-registers (AArch64) with zero C-ABI calls!
+struct VprCache {
+    vpr: [Option<Value>; 32],
+    vpr_dirty: u32,
+    acch: Option<Value>,
+    accm: Option<Value>,
+    accl: Option<Value>,
+    vcol: Option<Value>,
+    vcoh: Option<Value>,
+    vccl: Option<Value>,
+    acc_dirty: u8, // bits: 0=acch, 1=accm, 2=accl, 3=vcol, 4=vcoh, 5=vccl
+}
+
+impl VprCache {
+    fn new() -> Self {
+        Self {
+            vpr: [None; 32],
+            vpr_dirty: 0,
+            acch: None,
+            accm: None,
+            accl: None,
+            vcol: None,
+            vcoh: None,
+            vccl: None,
+            acc_dirty: 0,
+        }
+    }
+
+    fn read_vpr(&mut self, fb: &mut FunctionBuilder, h: &Helpers, r: usize) -> Value {
+        if let Some(v) = self.vpr[r] {
+            return v;
+        }
+        let v = fb.ins().load(
+            types::I16X8,
+            MemFlagsData::new().with_notrap(),
+            h.dev_ptr,
+            h.off_vpr + (r as i32) * 16,
+        );
+        self.vpr[r] = Some(v);
+        v
+    }
+
+    fn write_vpr(&mut self, r: usize, v: Value) {
+        self.vpr[r] = Some(v);
+        self.vpr_dirty |= 1u32 << r;
+    }
+
+    fn flush_vpr(&mut self, fb: &mut FunctionBuilder, h: &Helpers, r: usize) {
+        if (self.vpr_dirty & (1u32 << r)) != 0 {
+            if let Some(v) = self.vpr[r] {
+                fb.ins().store(
+                    MemFlagsData::new().with_notrap(),
+                    v,
+                    h.dev_ptr,
+                    h.off_vpr + (r as i32) * 16,
+                );
+            }
+            self.vpr_dirty &= !(1u32 << r);
+        }
+    }
+
+    fn invalidate_vpr(&mut self, r: usize) {
+        self.vpr[r] = None;
+        self.vpr_dirty &= !(1u32 << r);
+    }
+
+    fn read_special(&mut self, fb: &mut FunctionBuilder, h: &Helpers, slot: u8) -> Value {
+        let (field, off) = match slot {
+            0 => (&mut self.acch, h.off_acch),
+            1 => (&mut self.accm, h.off_accm),
+            2 => (&mut self.accl, h.off_accl),
+            3 => (&mut self.vcol, h.off_vcol),
+            4 => (&mut self.vcoh, h.off_vcoh),
+            5 => (&mut self.vccl, h.off_vccl),
+            _ => unreachable!(),
+        };
+        if let Some(v) = *field {
+            return v;
+        }
+        let v = fb
+            .ins()
+            .load(types::I16X8, MemFlagsData::new().with_notrap(), h.dev_ptr, off);
+        *field = Some(v);
+        v
+    }
+
+    fn write_special(&mut self, slot: u8, v: Value) {
+        match slot {
+            0 => self.acch = Some(v),
+            1 => self.accm = Some(v),
+            2 => self.accl = Some(v),
+            3 => self.vcol = Some(v),
+            4 => self.vcoh = Some(v),
+            5 => self.vccl = Some(v),
+            _ => unreachable!(),
+        }
+        self.acc_dirty |= 1u8 << slot;
+    }
+
+    fn flush_all(&mut self, fb: &mut FunctionBuilder, h: &Helpers) {
+        let trusted = MemFlagsData::new().with_notrap();
+        let mut mask = self.vpr_dirty;
+        while mask != 0 {
+            let r = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(v) = self.vpr[r] {
+                fb.ins()
+                    .store(trusted, v, h.dev_ptr, h.off_vpr + (r as i32) * 16);
+            }
+        }
+        self.vpr_dirty = 0;
+
+        let special_slots: [(u8, Option<Value>, i32); 6] = [
+            (0, self.acch, h.off_acch),
+            (1, self.accm, h.off_accm),
+            (2, self.accl, h.off_accl),
+            (3, self.vcol, h.off_vcol),
+            (4, self.vcoh, h.off_vcoh),
+            (5, self.vccl, h.off_vccl),
+        ];
+        for (bit, val_opt, off) in special_slots {
+            if (self.acc_dirty & (1u8 << bit)) != 0 {
+                if let Some(v) = val_opt {
+                    fb.ins().store(trusted, v, h.dev_ptr, off);
+                }
+            }
+        }
+        self.acc_dirty = 0;
+    }
+
+    fn invalidate_all(&mut self) {
+        self.vpr = [None; 32];
+        self.vpr_dirty = 0;
+        self.acch = None;
+        self.accm = None;
+        self.accl = None;
+        self.vcol = None;
+        self.vcoh = None;
+        self.vccl = None;
+        self.acc_dirty = 0;
+    }
+}
+
+/// Broadcast/shuffle `vt` according to RSP element selector `ve` (`0..16`).
+/// Exact match to `device.rsp.cpu.shuffle[ve]` in `src/device/rsp_cpu.rs`.
+fn emit_vte(fb: &mut FunctionBuilder, vt_val: Value, ve: usize) -> Value {
+    if ve <= 1 {
+        return vt_val;
+    }
+    if ve >= 8 {
+        let lane = (7 - (ve - 8)) as u8;
+        let elem = fb.ins().extractlane(vt_val, lane);
+        return fb.ins().splat(types::I16X8, elem);
+    }
+    let mask_bytes: [u8; 16] = match ve {
+        2 => [2, 3, 2, 3, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15],
+        3 => [0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13],
+        4 => [6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15],
+        5 => [4, 5, 4, 5, 4, 5, 4, 5, 12, 13, 12, 13, 12, 13, 12, 13],
+        6 => [2, 3, 2, 3, 2, 3, 2, 3, 10, 11, 10, 11, 10, 11, 10, 11],
+        7 => [0, 1, 0, 1, 0, 1, 0, 1, 8, 9, 8, 9, 8, 9, 8, 9],
+        _ => unreachable!(),
+    };
+    let imm = fb
+        .func
+        .dfg
+        .immediates
+        .push(ConstantData::from(mask_bytes.as_slice()));
+    let vt_b = fb.ins().bitcast(types::I8X16, MemFlagsData::new(), vt_val);
+    let shuf_b = fb.ins().shuffle(vt_b, vt_b, imm);
+    fb.ins().bitcast(types::I16X8, MemFlagsData::new(), shuf_b)
+}
+
+/// Saturating signed narrow of `(acch << 16 | accm)` (exact equivalent of `_mm_packs_epi32(unpacklo, unpackhi)`).
+fn emit_pack_acch_accm(fb: &mut FunctionBuilder, accm: Value, acch: Value) -> Value {
+    let accm_b = fb.ins().bitcast(types::I8X16, MemFlagsData::new(), accm);
+    let acch_b = fb.ins().bitcast(types::I8X16, MemFlagsData::new(), acch);
+    let lo_mask: [u8; 16] = [0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23];
+    let hi_mask: [u8; 16] = [8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31];
+    let lo_imm = fb
+        .func
+        .dfg
+        .immediates
+        .push(ConstantData::from(lo_mask.as_slice()));
+    let hi_imm = fb
+        .func
+        .dfg
+        .immediates
+        .push(ConstantData::from(hi_mask.as_slice()));
+    let lo_b = fb.ins().shuffle(accm_b, acch_b, lo_imm);
+    let hi_b = fb.ins().shuffle(accm_b, acch_b, hi_imm);
+    let lo_32 = fb.ins().bitcast(types::I32X4, MemFlagsData::new(), lo_b);
+    let hi_32 = fb.ins().bitcast(types::I32X4, MemFlagsData::new(), hi_b);
+    fb.ins().snarrow(lo_32, hi_32)
+}
+
+/// Clamp low-acc signed (`vmadl` / `vmadn` output clamp).
+fn emit_clamp_accl(fb: &mut FunctionBuilder, acch: Value, accm: Value, accl: Value) -> Value {
+    let s15 = fb.ins().iconst(types::I32, 15);
+    let z16 = fb.ins().iconst(types::I16, 0);
+    let vzero = fb.ins().splat(types::I16X8, z16);
+    let nhi = fb.ins().sshr(acch, s15);
+    let nmd = fb.ins().sshr(accm, s15);
+    let shi = fb.ins().icmp(IntCC::Equal, nhi, acch);
+    let smd = fb.ins().icmp(IntCC::Equal, nhi, nmd);
+    let cmask = fb.ins().band(smd, shi);
+    let cval = fb.ins().icmp(IntCC::Equal, nhi, vzero);
+    fb.ins().bitselect(cmask, accl, cval)
+}
+
+/// Portable 8-lane signed 16x16->32 widening multiply returning `(lo_i16x8, hi_i16x8)`.
+/// Uses `swiden_low`/`swiden_high` + `imul.i32x4` (supported natively on both x86-64 and AArch64 NEON `smull`).
+fn emit_smul_lo_hi(fb: &mut FunctionBuilder, a: Value, b: Value) -> (Value, Value) {
+    let a_lo = fb.ins().swiden_low(a);
+    let b_lo = fb.ins().swiden_low(b);
+    let p_lo = fb.ins().imul(a_lo, b_lo);
+    let a_hi = fb.ins().swiden_high(a);
+    let b_hi = fb.ins().swiden_high(b);
+    let p_hi = fb.ins().imul(a_hi, b_hi);
+
+    let p_lo_b = fb.ins().bitcast(types::I8X16, MemFlagsData::new(), p_lo);
+    let p_hi_b = fb.ins().bitcast(types::I8X16, MemFlagsData::new(), p_hi);
+    let lo_mask: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29];
+    let hi_mask: [u8; 16] = [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31];
+    let lo_imm = fb.func.dfg.immediates.push(ConstantData::from(lo_mask.as_slice()));
+    let hi_imm = fb.func.dfg.immediates.push(ConstantData::from(hi_mask.as_slice()));
+    let lo_b = fb.ins().shuffle(p_lo_b, p_hi_b, lo_imm);
+    let hi_b = fb.ins().shuffle(p_lo_b, p_hi_b, hi_imm);
+    let lo = fb.ins().bitcast(types::I16X8, MemFlagsData::new(), lo_b);
+    let hi = fb.ins().bitcast(types::I16X8, MemFlagsData::new(), hi_b);
+    (lo, hi)
+}
+
+/// Portable 8-lane unsigned 16x16->32 widening multiply returning `(lo_i16x8, hi_i16x8)`.
+/// Uses `uwiden_low`/`uwiden_high` + `imul.i32x4` (supported natively on both x86-64 and AArch64 NEON `umull`).
+fn emit_umul_lo_hi(fb: &mut FunctionBuilder, a: Value, b: Value) -> (Value, Value) {
+    let a_lo = fb.ins().uwiden_low(a);
+    let b_lo = fb.ins().uwiden_low(b);
+    let p_lo = fb.ins().imul(a_lo, b_lo);
+    let a_hi = fb.ins().uwiden_high(a);
+    let b_hi = fb.ins().uwiden_high(b);
+    let p_hi = fb.ins().imul(a_hi, b_hi);
+
+    let p_lo_b = fb.ins().bitcast(types::I8X16, MemFlagsData::new(), p_lo);
+    let p_hi_b = fb.ins().bitcast(types::I8X16, MemFlagsData::new(), p_hi);
+    let lo_mask: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29];
+    let hi_mask: [u8; 16] = [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31];
+    let lo_imm = fb.func.dfg.immediates.push(ConstantData::from(lo_mask.as_slice()));
+    let hi_imm = fb.func.dfg.immediates.push(ConstantData::from(hi_mask.as_slice()));
+    let lo_b = fb.ins().shuffle(p_lo_b, p_hi_b, lo_imm);
+    let hi_b = fb.ins().shuffle(p_lo_b, p_hi_b, hi_imm);
+    let lo = fb.ins().bitcast(types::I16X8, MemFlagsData::new(), lo_b);
+    let hi = fb.ins().bitcast(types::I16X8, MemFlagsData::new(), hi_b);
+    (lo, hi)
+}
+
+/// Native portable Cranelift `I16X8` SIMD lowering for hot RSP VU vector instructions.
+/// Returns `true` if lowered natively, `false` to fall back to `rsp_vu_instructions::*`.
+fn emit_rsp_vu_simd(
+    fb: &mut FunctionBuilder,
+    h: &Helpers,
+    vc: &mut VprCache,
+    opcode: u32,
+) -> bool {
+    let func = opcode & 0x3F;
+    let vt_idx = ((opcode >> 16) & 0x1F) as usize;
+    let ve = ((opcode >> 21) & 0xF) as usize;
+    let vs_idx = ((opcode >> 11) & 0x1F) as usize;
+    let vd_idx = ((opcode >> 6) & 0x1F) as usize;
+
+    match func {
+        // VMULF (0) / VMULU (1)
+        0 | 1 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let s1 = fb.ins().iconst(types::I32, 1);
+            let s15 = fb.ins().iconst(types::I32, 15);
+            let c_round = fb.ins().iconst(types::I16, -32768i16 as i64);
+            let v_round = fb.ins().splat(types::I16X8, c_round);
+
+            let (lo, hi) = emit_smul_lo_hi(fb, vs, vte);
+            let sign1 = fb.ins().ushr(lo, s15);
+            let lo_doubled = fb.ins().iadd(lo, lo);
+            let sign2 = fb.ins().ushr(lo_doubled, s15);
+
+            let accl = fb.ins().iadd(v_round, lo_doubled);
+            let hi_shl = fb.ins().ishl(hi, s1);
+            let signs = fb.ins().iadd(sign1, sign2);
+            let accm = fb.ins().iadd(hi_shl, signs);
+            let neg = fb.ins().sshr(accm, s15);
+            let neq = fb.ins().icmp(IntCC::Equal, vs, vte);
+            let acch = fb.ins().band_not(neg, neq); // _mm_andnot_si128(neq, neg)
+
+            let vd = if func == 0 {
+                let eq = fb.ins().band(neq, neg);
+                fb.ins().iadd(accm, eq)
+            } else {
+                let res = fb.ins().bor(accm, neg);
+                fb.ins().band_not(res, acch) // _mm_andnot_si128(acch, res)
+            };
+            vc.write_special(0, acch);
+            vc.write_special(1, accm);
+            vc.write_special(2, accl);
+            vc.write_vpr(vd_idx, vd);
+            true
+        }
+        // VMUDL (4)
+        4 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let z16 = fb.ins().iconst(types::I16, 0);
+            let vzero = fb.ins().splat(types::I16X8, z16);
+            let (_, accl) = emit_umul_lo_hi(fb, vs, vte);
+            vc.write_special(0, vzero);
+            vc.write_special(1, vzero);
+            vc.write_special(2, accl);
+            vc.write_vpr(vd_idx, accl);
+            true
+        }
+        // VMUDM (5) / VMUDN (6)
+        5 | 6 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let s15 = fb.ins().iconst(types::I32, 15);
+            let (accl, hi_u) = emit_umul_lo_hi(fb, vs, vte);
+            let accm = if func == 5 {
+                let sign = fb.ins().sshr(vs, s15);
+                let vta = fb.ins().band(vte, sign);
+                fb.ins().isub(hi_u, vta)
+            } else {
+                let sign = fb.ins().sshr(vte, s15);
+                let vsa = fb.ins().band(vs, sign);
+                fb.ins().isub(hi_u, vsa)
+            };
+            let acch = fb.ins().sshr(accm, s15);
+            vc.write_special(0, acch);
+            vc.write_special(1, accm);
+            vc.write_special(2, accl);
+            vc.write_vpr(vd_idx, if func == 5 { accm } else { accl });
+            true
+        }
+        // VMUDH (7)
+        7 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let z16 = fb.ins().iconst(types::I16, 0);
+            let vzero = fb.ins().splat(types::I16X8, z16);
+            let a_lo = fb.ins().swiden_low(vs);
+            let b_lo = fb.ins().swiden_low(vte);
+            let p_lo = fb.ins().imul(a_lo, b_lo);
+            let a_hi = fb.ins().swiden_high(vs);
+            let b_hi = fb.ins().swiden_high(vte);
+            let p_hi = fb.ins().imul(a_hi, b_hi);
+            let p_lo_b = fb.ins().bitcast(types::I8X16, MemFlagsData::new(), p_lo);
+            let p_hi_b = fb.ins().bitcast(types::I8X16, MemFlagsData::new(), p_hi);
+            let lo_mask: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29];
+            let hi_mask: [u8; 16] = [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31];
+            let lo_imm = fb.func.dfg.immediates.push(ConstantData::from(lo_mask.as_slice()));
+            let hi_imm = fb.func.dfg.immediates.push(ConstantData::from(hi_mask.as_slice()));
+            let accm_b = fb.ins().shuffle(p_lo_b, p_hi_b, lo_imm);
+            let acch_b = fb.ins().shuffle(p_lo_b, p_hi_b, hi_imm);
+            let accm = fb.ins().bitcast(types::I16X8, MemFlagsData::new(), accm_b);
+            let acch = fb.ins().bitcast(types::I16X8, MemFlagsData::new(), acch_b);
+            let vd = fb.ins().snarrow(p_lo, p_hi);
+            vc.write_special(0, acch);
+            vc.write_special(1, accm);
+            vc.write_special(2, vzero);
+            vc.write_vpr(vd_idx, vd);
+            true
+        }
+        // VMACF (8) / VMACU (9)
+        8 | 9 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let s1 = fb.ins().iconst(types::I32, 1);
+            let s15 = fb.ins().iconst(types::I32, 15);
+            let z16 = fb.ins().iconst(types::I16, 0);
+            let vzero = fb.ins().splat(types::I16X8, z16);
+
+            let (lo, hi) = emit_smul_lo_hi(fb, vs, vte);
+            let carry = fb.ins().ushr(lo, s15);
+            let hi_shl = fb.ins().ishl(hi, s1);
+            let md = fb.ins().bor(hi_shl, carry);
+            let lo_doubled = fb.ins().ishl(lo, s1);
+            let hi_sign = fb.ins().sshr(hi, s15);
+
+            let accl_old = vc.read_special(fb, h, 2);
+            let accl = fb.ins().iadd(accl_old, lo_doubled);
+            let sat_l = fb.ins().uadd_sat(accl_old, lo_doubled);
+            let borrow_from_l = fb.ins().icmp(IntCC::NotEqual, sat_l, accl);
+
+            let md_adjusted = fb.ins().isub(md, borrow_from_l);
+            let zero_md = fb.ins().icmp(IntCC::Equal, md_adjusted, vzero);
+            let borrow_to_h = fb.ins().band(zero_md, borrow_from_l);
+            let hi_adjusted = fb.ins().isub(hi_sign, borrow_to_h);
+
+            let accm_old = vc.read_special(fb, h, 1);
+            let accm = fb.ins().iadd(accm_old, md_adjusted);
+            let sat_m = fb.ins().uadd_sat(accm_old, md_adjusted);
+            let borrow_from_m = fb.ins().icmp(IntCC::NotEqual, sat_m, accm);
+
+            let acch_old = vc.read_special(fb, h, 0);
+            let acch1 = fb.ins().iadd(acch_old, hi_adjusted);
+            let acch = fb.ins().isub(acch1, borrow_from_m);
+
+            let vd = if func == 8 {
+                emit_pack_acch_accm(fb, accm, acch)
+            } else {
+                let mmask = fb.ins().sshr(accm, s15);
+                let hmask = fb.ins().sshr(acch, s15);
+                let md_res = fb.ins().bor(mmask, accm);
+                let positive = fb.ins().icmp(IntCC::SignedGreaterThan, acch, vzero);
+                let final_res = fb.ins().band_not(md_res, hmask);
+                fb.ins().bor(positive, final_res)
+            };
+            vc.write_special(0, acch);
+            vc.write_special(1, accm);
+            vc.write_special(2, accl);
+            vc.write_vpr(vd_idx, vd);
+            true
+        }
+        // VMADL (12)
+        12 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let z16 = fb.ins().iconst(types::I16, 0);
+            let vzero = fb.ins().splat(types::I16X8, z16);
+
+            let (_, hi) = emit_umul_lo_hi(fb, vs, vte);
+            let accl_old = vc.read_special(fb, h, 2);
+            let accl = fb.ins().iadd(accl_old, hi);
+            let sat_l = fb.ins().uadd_sat(accl_old, hi);
+            let borrow = fb.ins().icmp(IntCC::NotEqual, sat_l, accl);
+
+            let accm_old = vc.read_special(fb, h, 1);
+            let accm = fb.ins().isub(accm_old, borrow);
+            let pos_borrow = fb.ins().isub(vzero, borrow);
+            let sat_m = fb.ins().uadd_sat(accm_old, pos_borrow);
+            let borrow_h = fb.ins().icmp(IntCC::NotEqual, sat_m, accm);
+
+            let acch_old = vc.read_special(fb, h, 0);
+            let acch = fb.ins().isub(acch_old, borrow_h);
+
+            let vd = emit_clamp_accl(fb, acch, accm, accl);
+            vc.write_special(0, acch);
+            vc.write_special(1, accm);
+            vc.write_special(2, accl);
+            vc.write_vpr(vd_idx, vd);
+            true
+        }
+        // VMADM (13) / VMADN (14)
+        13 | 14 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let s15 = fb.ins().iconst(types::I32, 15);
+
+            let (lo, hi_u) = emit_umul_lo_hi(fb, vs, vte);
+            let hi0 = if func == 13 {
+                let sign = fb.ins().sshr(vs, s15);
+                let vta = fb.ins().band(vte, sign);
+                fb.ins().isub(hi_u, vta)
+            } else {
+                let sign = fb.ins().sshr(vte, s15);
+                let vsa = fb.ins().band(vs, sign);
+                fb.ins().isub(hi_u, vsa)
+            };
+
+            let accl_old = vc.read_special(fb, h, 2);
+            let accl = fb.ins().iadd(accl_old, lo);
+            let sat_l = fb.ins().uadd_sat(accl_old, lo);
+            let borrow = fb.ins().icmp(IntCC::NotEqual, sat_l, accl);
+
+            let hi = fb.ins().isub(hi0, borrow);
+            let accm_old = vc.read_special(fb, h, 1);
+            let accm = fb.ins().iadd(accm_old, hi);
+            let sat_m = fb.ins().uadd_sat(accm_old, hi);
+            let borrow_h = fb.ins().icmp(IntCC::NotEqual, sat_m, accm);
+
+            let hi_sign = fb.ins().sshr(hi, s15);
+            let acch_old = vc.read_special(fb, h, 0);
+            let acch1 = fb.ins().iadd(acch_old, hi_sign);
+            let acch = fb.ins().isub(acch1, borrow_h);
+
+            let vd = if func == 13 {
+                emit_pack_acch_accm(fb, accm, acch)
+            } else {
+                emit_clamp_accl(fb, acch, accm, accl)
+            };
+            vc.write_special(0, acch);
+            vc.write_special(1, accm);
+            vc.write_special(2, accl);
+            vc.write_vpr(vd_idx, vd);
+            true
+        }
+        // VMADH (15)
+        15 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+
+            let (lo, hi0) = emit_smul_lo_hi(fb, vs, vte);
+
+            let accm_old = vc.read_special(fb, h, 1);
+            let accm = fb.ins().iadd(accm_old, lo);
+            let sat_m = fb.ins().uadd_sat(accm_old, lo);
+            let borrow = fb.ins().icmp(IntCC::NotEqual, sat_m, accm);
+
+            let hi = fb.ins().isub(hi0, borrow);
+            let acch_old = vc.read_special(fb, h, 0);
+            let acch = fb.ins().iadd(acch_old, hi);
+
+            let vd = emit_pack_acch_accm(fb, accm, acch);
+            vc.write_special(0, acch);
+            vc.write_special(1, accm);
+            vc.write_vpr(vd_idx, vd);
+            true
+        }
+        // VADD (16)
+        16 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let vcol = vc.read_special(fb, h, 3);
+            let z16 = fb.ins().iconst(types::I16, 0);
+            let vzero = fb.ins().splat(types::I16X8, z16);
+
+            let sum = fb.ins().iadd(vs, vte);
+            let accl = fb.ins().isub(sum, vcol);
+            let minv = fb.ins().smin(vs, vte);
+            let maxv = fb.ins().smax(vs, vte);
+            let min_adj = fb.ins().ssub_sat(minv, vcol);
+            let vd = fb.ins().sadd_sat(min_adj, maxv);
+
+            vc.write_special(2, accl);
+            vc.write_special(3, vzero);
+            vc.write_special(4, vzero);
+            vc.write_vpr(vd_idx, vd);
+            true
+        }
+        // VSUB (17)
+        17 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let vcol = vc.read_special(fb, h, 3);
+            let z16 = fb.ins().iconst(types::I16, 0);
+            let vzero = fb.ins().splat(types::I16X8, z16);
+
+            let udiff = fb.ins().isub(vte, vcol);
+            let sdiff = fb.ins().ssub_sat(vte, vcol);
+            let accl = fb.ins().isub(vs, udiff);
+            let ov = fb.ins().icmp(IntCC::SignedGreaterThan, sdiff, udiff);
+            let sub_res = fb.ins().ssub_sat(vs, sdiff);
+            let vd = fb.ins().sadd_sat(sub_res, ov);
+
+            vc.write_special(2, accl);
+            vc.write_special(3, vzero);
+            vc.write_special(4, vzero);
+            vc.write_vpr(vd_idx, vd);
+            true
+        }
+        // VABS (19)
+        19 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let z16 = fb.ins().iconst(types::I16, 0);
+            let vzero = fb.ins().splat(types::I16X8, z16);
+            let s15 = fb.ins().iconst(types::I32, 15);
+
+            let vs0 = fb.ins().icmp(IntCC::Equal, vs, vzero);
+            let slt = fb.ins().sshr(vs, s15);
+            let r0 = fb.ins().band_not(vte, vs0);
+            let r1 = fb.ins().bxor(r0, slt);
+            let accl = fb.ins().isub(r1, slt);
+            let vd = fb.ins().ssub_sat(r1, slt);
+
+            vc.write_special(2, accl);
+            vc.write_vpr(vd_idx, vd);
+            true
+        }
+        // VADDC (20)
+        20 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let z16 = fb.ins().iconst(types::I16, 0);
+            let vzero = fb.ins().splat(types::I16X8, z16);
+
+            let sum = fb.ins().uadd_sat(vs, vte);
+            let accl = fb.ins().iadd(vs, vte);
+            let vcol = fb.ins().icmp(IntCC::NotEqual, sum, accl);
+
+            vc.write_special(2, accl);
+            vc.write_special(3, vcol);
+            vc.write_special(4, vzero);
+            vc.write_vpr(vd_idx, accl);
+            true
+        }
+        // VSUBC (21)
+        21 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let z16 = fb.ins().iconst(types::I16, 0);
+            let vzero = fb.ins().splat(types::I16X8, z16);
+
+            let udiff = fb.ins().usub_sat(vs, vte);
+            let equal = fb.ins().icmp(IntCC::Equal, vs, vte);
+            let diff0 = fb.ins().icmp(IntCC::Equal, udiff, vzero);
+            let vcoh = fb.ins().icmp(IntCC::NotEqual, vs, vte);
+            let vcol = fb.ins().band_not(diff0, equal);
+            let accl = fb.ins().isub(vs, vte);
+
+            vc.write_special(2, accl);
+            vc.write_special(3, vcol);
+            vc.write_special(4, vcoh);
+            vc.write_vpr(vd_idx, accl);
+            true
+        }
+        // VSAR (29)
+        29 => {
+            let vd = match ve {
+                0x8 => vc.read_special(fb, h, 0),
+                0x9 => vc.read_special(fb, h, 1),
+                0xa => vc.read_special(fb, h, 2),
+                _ => {
+                    let z16 = fb.ins().iconst(types::I16, 0);
+                    fb.ins().splat(types::I16X8, z16)
+                }
+            };
+            vc.write_vpr(vd_idx, vd);
+            true
+        }
+        // VMRG (39)
+        39 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let vccl = vc.read_special(fb, h, 5);
+            let z16 = fb.ins().iconst(types::I16, 0);
+            let vzero = fb.ins().splat(types::I16X8, z16);
+
+            let accl = fb.ins().bitselect(vccl, vs, vte);
+            vc.write_special(2, accl);
+            vc.write_special(3, vzero);
+            vc.write_special(4, vzero);
+            vc.write_vpr(vd_idx, accl);
+            true
+        }
+        // VAND (40) / VNAND (41) / VOR (42) / VNOR (43) / VXOR (44) / VNXOR (45)
+        40..=45 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let res = match func {
+                40 => fb.ins().band(vs, vte),
+                41 => {
+                    let t = fb.ins().band(vs, vte);
+                    fb.ins().bnot(t)
+                }
+                42 => fb.ins().bor(vs, vte),
+                43 => {
+                    let t = fb.ins().bor(vs, vte);
+                    fb.ins().bnot(t)
+                }
+                44 => fb.ins().bxor(vs, vte),
+                45 => {
+                    let t = fb.ins().bxor(vs, vte);
+                    fb.ins().bnot(t)
+                }
+                _ => unreachable!(),
+            };
+            vc.write_special(2, res);
+            vc.write_vpr(vd_idx, res);
+            true
+        }
+        // VZERO (18, 22..28, 30, 31, 46, 47, 56..62)
+        18 | 22..=28 | 30 | 31 | 46 | 47 | 56..=62 => {
+            let vs = vc.read_vpr(fb, h, vs_idx);
+            let vt = vc.read_vpr(fb, h, vt_idx);
+            let vte = emit_vte(fb, vt, ve);
+            let z16 = fb.ins().iconst(types::I16, 0);
+            let vzero = fb.ins().splat(types::I16X8, z16);
+            let accl = fb.ins().iadd(vs, vte);
+            vc.write_special(2, accl);
+            vc.write_vpr(vd_idx, vzero);
+            true
+        }
+        // VNOP (55, 63)
+        55 | 63 => true,
+        _ => false,
     }
 }
 
@@ -1059,13 +1791,18 @@ fn emit_rsp_normal_op(
     fb: &mut FunctionBuilder,
     h: &Helpers,
     regs: &mut GprCache,
+    vcache: &mut VprCache,
     insn: device::rsp_cpu::Instructions,
 ) {
     let opcode = insn.opcode;
     let trusted = MemFlagsData::new().with_notrap();
 
-    // Pure VU vector ALU instruction: does NOT touch GPRs at all!
+    // Pure VU vector ALU instruction: lower hot vector ops natively into portable I16X8 SIMD!
     if is_vu_op(opcode) {
+        if emit_rsp_vu_simd(fb, h, vcache, opcode) {
+            return;
+        }
+        vcache.flush_all(fb, h);
         let faddr = insn.func as usize;
         let op_val = fb.ins().iconst(types::I32, opcode as i64);
         if let Some(&direct) = h.local_hot.get(&faddr) {
@@ -1074,6 +1811,7 @@ fn emit_rsp_normal_op(
             let fptr = fb.ins().iconst(h.ptr_ty, faddr as i64);
             fb.ins().call(h.h_call_vu, &[h.dev_ptr, fptr, op_val]);
         }
+        vcache.invalidate_all();
         return;
     }
 
@@ -1394,9 +2132,36 @@ fn emit_rsp_normal_op(
 
             fb.switch_to_block(merge_blk);
         }
-        50 | 58 => {
-            // LWC2 / SWC2: only reads gpr[rs]
+        50 => {
+            // LWC2: reads gpr[rs], writes vpr[rt] (or 8 VPRs for LTV rd==11)
             regs.flush_reg(fb, h, rs);
+            if rd == 11 {
+                vcache.flush_all(fb, h);
+            } else {
+                vcache.flush_vpr(fb, h, rt);
+            }
+            let faddr = insn.func as usize;
+            let op_val = fb.ins().iconst(types::I32, opcode as i64);
+            if let Some(&direct) = h.local_hot.get(&faddr) {
+                fb.ins().call(direct, &[h.dev_ptr, op_val]);
+            } else {
+                let fptr = fb.ins().iconst(h.ptr_ty, faddr as i64);
+                fb.ins().call(h.h_call_su, &[h.dev_ptr, fptr, op_val]);
+            }
+            if rd == 11 {
+                vcache.invalidate_all();
+            } else {
+                vcache.invalidate_vpr(rt);
+            }
+        }
+        58 => {
+            // SWC2: reads gpr[rs] and vpr[rt] (or 8 VPRs for STV rd==11); never modifies VPRs/acc!
+            regs.flush_reg(fb, h, rs);
+            if rd == 11 {
+                vcache.flush_all(fb, h);
+            } else {
+                vcache.flush_vpr(fb, h, rt);
+            }
             let faddr = insn.func as usize;
             let op_val = fb.ins().iconst(types::I32, opcode as i64);
             if let Some(&direct) = h.local_hot.get(&faddr) {
@@ -1408,6 +2173,7 @@ fn emit_rsp_normal_op(
         }
         18 => {
             // COP2: mfc2(0), cfc2(2), mtc2(4), ctc2(6)
+            vcache.flush_all(fb, h);
             let sub = (opcode >> 21) & 0xF;
             match sub {
                 0 | 2 => {
@@ -1433,6 +2199,7 @@ fn emit_rsp_normal_op(
                         let fptr = fb.ins().iconst(h.ptr_ty, faddr as i64);
                         fb.ins().call(h.h_call_su, &[h.dev_ptr, fptr, op_val]);
                     }
+                    vcache.invalidate_all();
                 }
                 _ => {}
             }
