@@ -1,0 +1,32 @@
+{
+  "repository": "https://github.com/sarahkittyy/brawlonline.net",
+  "pinned_branch": "other-games-save-load-speedups",
+  "pinned_commit": "2c8502801",
+  "origin_main_commit": "5efd2c89690e84416e05fc07a19937a3f9e6c073",
+  "protocol_compatibility": {
+    "app_version": "0.1.0",
+    "mm_default_host": "mm.brawlonline.net",
+    "mm_default_port": 43113,
+    "accounts_default_url": "https://brawlonline.net",
+    "mods_room_cli": "--mods-room",
+    "mods_room_files": ["user.json", "mods-request.json", "mods-room.json", "input-delay.json"],
+    "harness_protocol_version": 1
+  },
+  "vendored_paths": [
+    {
+      "upstream": "dolphin/Externals/enet",
+      "local": "dependencies/brawlonline/enet",
+      "notes": "ENet 1.3 + BrawlOnline IPv6 extension (ENET_BRAWL_IPV6=1)"
+    },
+    {
+      "upstream": "dolphin/Externals/picojson",
+      "local": "dependencies/brawlonline/picojson",
+      "notes": "BrawlOnline JSON parser/serializer for mm, ModsRoom, and harness messages"
+    },
+    {
+      "upstream": "dolphin/Source/Core/Core/Brawlback/include/gekkonet/GekkoLib",
+      "local": "dependencies/gekkonet/GekkoLib",
+      "notes": "Verified bit-identical to brawlonline.net GekkoLib"
+    }
+  ]
+}

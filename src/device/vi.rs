@@ -197,6 +197,7 @@ pub fn update_screen(device: &mut device::Device) {
     }
 
     if !in_rollback
+        && !crate::rollback::owns_pacing(device)
         && device
             .ui
             .speed_limiter

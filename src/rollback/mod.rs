@@ -2,22 +2,141 @@
 //!
 //! Architecture:
 //! - [`mem::RdramDeltaTracker`]: JIT-assisted inline dirty-page bitmap (`rdram_dirty[2048]`)
-//!   + 64-byte cache-line undo-log delta snapshots + incremental 64-bit XOR RDRAM hash.
-//!   Achieves sub-50 µs save/restore with zero OS signal handlers or `mprotect` syscalls.
-//! - [`state::CoreSnapshot`]: Lightweight (~25 KiB) non-RDRAM guest register/event snapshot
-//!   skipping 8 MiB RDRAM, 260 KiB static memory/cache tables, and 1.25 MiB Parallel-RDP blobs.
+//!   with 64-byte cache-line undo-log delta snapshots and incremental 64-bit XOR RDRAM hash
+//!   (~40 µs save / ~75 µs 8-frame restore with zero OS signal handlers or `mprotect`).
+//! - [`state::CoreSnapshot`]: Lightweight non-RDRAM guest register/cache/event snapshot
+//!   skipping 4–8 MiB RDRAM, static memory-map tables, and 1.25 MiB Parallel-RDP blobs.
 //! - Parallel-RDP resim-skip (`ui::video::set_resimulating(true)`): skips Vulkan draw calls,
 //!   texture uploads, and timeline stalls during rolled-back frames while preserving exact
-//!   `EVENT_TYPE_DP` cycle timing.
+//!   `EVENT_TYPE_DP` cycle timing (~1.9–2.4 ms/frame during 4P resimulation).
+//! - [`net::RollbackNet`]: Vendored BrawlOnline `GekkoLib` 2–4P UDP rollback with `'S'` v1
+//!   subframe input suggestions, `'H'` v2 pre-sync ROM/S0 handshake, and `gekko_frames_ahead()` pacing.
+//! - [`bridge::BrawlOnlineBridge`]: Vendored BrawlOnline ENet 1.3 + IPv6 `mm.brawlonline.net:43113`
+//!   room client and `<User>/Online/` launcher file handoff.
+//! - [`harness::RollbackHarness`]: BrawlOnline v1 JSON-over-TCP automation harness.
 
+pub mod bridge;
+pub mod ffi;
+pub mod harness;
 pub mod mem;
+pub mod net;
 pub mod state;
 
 use crate::{device, ui};
+use bridge::{BrawlOnlineBridge, BridgeEvent, ModsRoomConfig, compute_content_build_hash};
+use harness::{EmuCommand, HarnessSnapshots, RollbackHarness};
 use mem::{RdramDeltaTracker, RestoreProfile, SnapshotProfile};
+use net::{AdvanceOp, ContentFingerprint, MachineSessionConfig, RollbackNet};
+use sha2::{Digest, Sha256};
 use state::CoreSnapshot;
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// Launch configuration for the rollback / BrawlOnline subsystem (CLI flags + env fallbacks).
+#[derive(Clone, Debug, Default)]
+pub struct RollbackLaunchConfig {
+    pub enabled: bool,
+    pub machine_session_json: Option<String>,
+    pub mods_room_json: Option<String>,
+    pub user_dir: Option<PathBuf>,
+    pub online_dir: Option<PathBuf>,
+    pub mm_host: Option<String>,
+    pub mm_port: Option<u16>,
+    pub use_dev_server: bool,
+    pub input_delay: Option<u8>,
+    pub harness_port: Option<u16>,
+    pub mute_audio: bool,
+}
+
+impl RollbackLaunchConfig {
+    /// Merge CLI options with standard BrawlOnline / Gopher64 environment variable fallbacks.
+    pub fn resolve_with_env(mut self) -> Self {
+        if self.machine_session_json.is_none() {
+            self.machine_session_json = std::env::var("PPR_MACHINE_SESSION")
+                .ok()
+                .filter(|s| !s.is_empty());
+        }
+        if self.mods_room_json.is_none() {
+            self.mods_room_json = std::env::var("PPR_MODS_ROOM")
+                .ok()
+                .filter(|s| !s.is_empty());
+        }
+        if self.user_dir.is_none() {
+            self.user_dir = std::env::var("GOPHER64_BRAWLONLINE_USER_DIR")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+        }
+        if self.online_dir.is_none() {
+            self.online_dir = std::env::var("GOPHER64_BRAWLONLINE_ONLINE_DIR")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+        }
+        if self.mm_host.is_none() {
+            self.mm_host = std::env::var("GOPHER64_MM_HOST")
+                .ok()
+                .filter(|s| !s.is_empty());
+        }
+        if self.mm_port.is_none() {
+            self.mm_port = std::env::var("GOPHER64_MM_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok());
+        }
+        if self.input_delay.is_none() {
+            self.input_delay = std::env::var("GOPHER64_NET_DELAY")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .map(|d| d.min(9));
+        }
+        if self.harness_port.is_none() {
+            self.harness_port = std::env::var("PPR_HARNESS_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok());
+        }
+        if !self.mute_audio {
+            let env_mute = std::env::var_os("GOPHER64_MUTE_AUDIO").is_some();
+            let harness_audio = std::env::var("PPR_HARNESS_AUDIO")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            self.mute_audio = env_mute || (self.harness_port.is_some() && !harness_audio);
+        }
+        if self.machine_session_json.is_some()
+            || self.mods_room_json.is_some()
+            || self.harness_port.is_some()
+            || std::env::var_os("GOPHER64_ROLLBACK").is_some()
+            || std::env::var_os("GOPHER64_ROLLBACK_TEST").is_some()
+        {
+            self.enabled = true;
+        }
+        self
+    }
+
+    pub fn resolved_online_dir(&self) -> PathBuf {
+        if let Some(od) = &self.online_dir {
+            return od.clone();
+        }
+        if let Some(ud) = &self.user_dir {
+            return ud.join("Online");
+        }
+        ui::get_dirs().data_dir.join("Online")
+    }
+
+    pub fn resolved_mm_host(&self) -> String {
+        if let Some(h) = &self.mm_host {
+            return h.clone();
+        }
+        if self.use_dev_server {
+            return "127.0.0.1".to_string();
+        }
+        "mm.brawlonline.net".to_string()
+    }
+
+    pub fn resolved_mm_port(&self) -> u16 {
+        self.mm_port.unwrap_or(43113)
+    }
+}
 
 /// Rolling timing telemetry for rollback saves, restores, and resimulation.
 #[derive(Debug, Default, Clone)]
@@ -63,6 +182,48 @@ impl RollbackTimings {
             self.max_resim_frame_ms = ms;
         }
     }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let avg_snap = if self.snapshots > 0 {
+            self.total_snap_us / self.snapshots as f64
+        } else {
+            0.0
+        };
+        let avg_restore = if self.restores > 0 {
+            self.total_restore_us / self.restores as f64
+        } else {
+            0.0
+        };
+        let avg_pages = if self.snapshots > 0 {
+            self.total_dirty_pages as f64 / self.snapshots as f64
+        } else {
+            0.0
+        };
+        let avg_granules = if self.snapshots > 0 {
+            self.total_dirty_granules as f64 / self.snapshots as f64
+        } else {
+            0.0
+        };
+        let avg_resim = if self.resim_frames > 0 {
+            self.total_resim_ms / self.resim_frames as f64
+        } else {
+            0.0
+        };
+        serde_json::json!({
+            "snapshots": self.snapshots,
+            "avg_snap_us": avg_snap,
+            "max_snap_us": self.max_snap_us,
+            "avg_dirty_pages": avg_pages,
+            "avg_dirty_granules": avg_granules,
+            "restores": self.restores,
+            "avg_restore_us": avg_restore,
+            "max_restore_us": self.max_restore_us,
+            "total_granules_restored": self.total_granules_restored,
+            "resim_frames": self.resim_frames,
+            "avg_resim_ms": avg_resim,
+            "max_resim_frame_ms": self.max_resim_frame_ms,
+        })
+    }
 }
 
 /// Built-in local synthetic rollback determinism & performance self-test (`GOPHER64_ROLLBACK_TEST=<depth>`).
@@ -71,9 +232,7 @@ struct LocalSelfTest {
     interval: i32,
     warmup_frames: i32,
     cycle_start_frame: i32,
-    /// Recorded `(frame, ram_hash, core_hash, inputs)` during `RunA`.
     run_a: Vec<(i32, u64, u64, [ui::input::InputData; 4])>,
-    /// When `Some(idx)`, we are re-simulating `run_a[idx]` and comparing hashes against `RunA`.
     resim_idx: Option<usize>,
     cycles_passed: u64,
     mismatches: u64,
@@ -81,10 +240,7 @@ struct LocalSelfTest {
 
 impl LocalSelfTest {
     fn from_env() -> Option<Self> {
-        let depth: i32 = std::env::var("GOPHER64_ROLLBACK_TEST")
-            .ok()?
-            .parse()
-            .ok()?;
+        let depth: i32 = std::env::var("GOPHER64_ROLLBACK_TEST").ok()?.parse().ok()?;
         if depth <= 0 {
             return None;
         }
@@ -110,48 +266,27 @@ impl LocalSelfTest {
     }
 }
 
-pub struct RollbackEngine {
+/// Owns the delta RDRAM tracker, pooled `CoreSnapshot` ring, and timing telemetry separately
+/// from `RollbackNet` so `step_session` can borrow `net`, `store`, and `pending_ops` disjointly.
+pub struct RollbackStateStore {
     pub mem: RdramDeltaTracker,
     core_snaps: VecDeque<CoreSnapshot>,
     core_pool: Vec<CoreSnapshot>,
-    pub sim_frame: i32,
-    pub max_audio_frame: i32,
-    pub resimulating: bool,
-    pub replaying_audio: bool,
-    pub mute_audio: bool,
-    pub current_inputs: Option<[ui::input::InputData; 4]>,
+    pub last_ram_hash: u64,
+    pub last_core_hash: u64,
     pub timings: RollbackTimings,
-    last_resim_start: Option<Instant>,
-    self_test: Option<LocalSelfTest>,
 }
 
-impl RollbackEngine {
-    pub fn from_env() -> Option<Box<Self>> {
-        let self_test = LocalSelfTest::from_env();
-        let enabled = self_test.is_some()
-            || std::env::var_os("GOPHER64_ROLLBACK").is_some();
-        if !enabled {
-            return None;
-        }
-        let mute_audio = std::env::var_os("GOPHER64_MUTE_AUDIO").is_some();
-        Some(Box::new(Self {
+impl RollbackStateStore {
+    fn new() -> Self {
+        Self {
             mem: RdramDeltaTracker::new(),
             core_snaps: VecDeque::with_capacity(32),
             core_pool: Vec::with_capacity(32),
-            sim_frame: 0,
-            max_audio_frame: 0,
-            resimulating: false,
-            replaying_audio: false,
-            mute_audio,
-            current_inputs: None,
+            last_ram_hash: 0,
+            last_core_hash: 0,
             timings: RollbackTimings::default(),
-            last_resim_start: None,
-            self_test,
-        }))
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.mem.is_armed()
+        }
     }
 
     /// Capture a full lightweight snapshot (`RdramDeltaTracker` + `CoreSnapshot`) for `frame`.
@@ -159,8 +294,11 @@ impl RollbackEngine {
     pub fn save_frame(&mut self, device: &mut device::Device, frame: i32) -> (u64, u64, u64) {
         let (snap_id, ram_hash) = if !self.mem.is_armed() {
             self.core_snaps.clear();
-            self.mem
-                .init(frame, &device.rdram.mem, &mut device.jit.cpu_tracking.rdram_dirty)
+            self.mem.init(
+                frame,
+                &device.rdram.mem,
+                &mut device.jit.cpu_tracking.rdram_dirty,
+            )
         } else {
             let (id, hash, prof) = self.mem.snapshot(
                 frame,
@@ -183,7 +321,9 @@ impl RollbackEngine {
             ch
         };
 
-        // Keep bounded ring (max 24 frames).
+        self.last_ram_hash = ram_hash;
+        self.last_core_hash = core_hash;
+
         if self.core_snaps.len() > 24 {
             let min_frame = frame - 20;
             self.prune_older_than(min_frame);
@@ -259,18 +399,16 @@ impl RollbackEngine {
         }
         if let Some(target) = self.core_snaps.back() {
             target.restore_into(device);
+            self.last_core_hash = target.core_hash;
         }
-        self.sim_frame = frame;
+        self.last_ram_hash = self.mem.ram_hash();
         true
     }
 
     pub fn prune_older_than(&mut self, min_frame: i32) {
         self.mem.prune_older_than(min_frame);
         while self.core_snaps.len() > 1 {
-            let should_drop = self
-                .core_snaps
-                .front()
-                .is_some_and(|s| s.frame < min_frame);
+            let should_drop = self.core_snaps.front().is_some_and(|s| s.frame < min_frame);
             if !should_drop {
                 break;
             }
@@ -281,6 +419,137 @@ impl RollbackEngine {
             }
         }
     }
+}
+
+pub struct RollbackEngine {
+    pub store: RollbackStateStore,
+    pub net: RollbackNet,
+    pub bridge: Option<BrawlOnlineBridge>,
+    pub harness: Option<RollbackHarness>,
+    pub fingerprint: ContentFingerprint,
+    pub game_crc: String,
+    pub build_hash: String,
+    pub boot_frame: u64,
+    pub sim_frame: i32,
+    pub max_audio_frame: i32,
+    pub resimulating: bool,
+    pub replaying_audio: bool,
+    pub mute_audio: bool,
+    pub current_inputs: Option<[ui::input::InputData; 4]>,
+    pending_ops: VecDeque<AdvanceOp>,
+    active_op: Option<AdvanceOp>,
+    last_resim_start: Option<Instant>,
+    self_test: Option<LocalSelfTest>,
+}
+
+impl RollbackEngine {
+    pub fn from_config(
+        cfg: &RollbackLaunchConfig,
+        rom_contents: &[u8],
+        rdram_size: u32,
+        overclock: bool,
+    ) -> Option<Box<Self>> {
+        let resolved = cfg.clone().resolve_with_env();
+        let self_test = LocalSelfTest::from_env();
+        if !resolved.enabled && self_test.is_none() {
+            return None;
+        }
+
+        let rom_sha256: [u8; 32] = Sha256::digest(rom_contents).into();
+        let fingerprint = ContentFingerprint::from_rom(&rom_sha256, rdram_size, overclock);
+        let build_hash = compute_content_build_hash(&rom_sha256, rdram_size, overclock);
+        let game_crc = ui::storage::get_game_crc(rom_contents);
+
+        let mut net = RollbackNet::new();
+        if let Some(d) = resolved.input_delay {
+            net.set_input_delay(d);
+        }
+
+        let mut bridge = None;
+        if let Some(raw_room) = &resolved.mods_room_json {
+            match ModsRoomConfig::from_json_str(raw_room, resolved.input_delay) {
+                Ok(mut room_cfg) => {
+                    net.configure_mods_room(
+                        room_cfg.local_port,
+                        room_cfg.delay,
+                        room_cfg.rtc,
+                        room_cfg.start_boot_frame,
+                    );
+                    if room_cfg.build_hash.is_empty() {
+                        room_cfg.build_hash = build_hash.clone();
+                    }
+                    bridge = Some(BrawlOnlineBridge::start(
+                        resolved.resolved_online_dir(),
+                        resolved.resolved_mm_host(),
+                        resolved.resolved_mm_port(),
+                        room_cfg,
+                    ));
+                }
+                Err(e) => eprintln!("[BrawlOnline] {e}"),
+            }
+        } else if let Some(raw_sess) = &resolved.machine_session_json {
+            match MachineSessionConfig::from_json_str(raw_sess) {
+                Ok(mut sess_cfg) => {
+                    if let Some(d) = resolved.input_delay {
+                        sess_cfg.delay = d.min(9);
+                    }
+                    if let Err(e) = net.configure_machine_session(sess_cfg) {
+                        eprintln!("[RollbackNet] {e}");
+                    }
+                }
+                Err(e) => eprintln!("[RollbackNet] {e}"),
+            }
+        }
+
+        let harness = if let Some(port) = resolved.harness_port {
+            match RollbackHarness::start(port) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    eprintln!("[RollbackHarness] {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        Some(Box::new(Self {
+            store: RollbackStateStore::new(),
+            net,
+            bridge,
+            harness,
+            fingerprint,
+            game_crc,
+            build_hash,
+            boot_frame: 0,
+            sim_frame: 0,
+            max_audio_frame: -1,
+            resimulating: false,
+            replaying_audio: false,
+            mute_audio: resolved.mute_audio,
+            current_inputs: None,
+            pending_ops: VecDeque::with_capacity(16),
+            active_op: None,
+            last_resim_start: None,
+            self_test,
+        }))
+    }
+
+    pub fn is_netplay_mode(&self) -> bool {
+        self.net.is_configured() || self.bridge.is_some()
+    }
+
+    pub fn save_frame(&mut self, device: &mut device::Device, frame: i32) -> (u64, u64, u64) {
+        self.store.save_frame(device, frame)
+    }
+
+    pub fn load_frame(&mut self, device: &mut device::Device, frame: i32) -> bool {
+        let ok = self.store.load_frame(device, frame);
+        if ok {
+            self.sim_frame = frame;
+        }
+        ok
+    }
 
     pub fn set_resimulating(&mut self, resim: bool) {
         if self.resimulating != resim {
@@ -288,15 +557,193 @@ impl RollbackEngine {
             ui::video::set_resimulating(resim);
         }
     }
+
+    pub fn shutdown(&mut self) {
+        self.set_resimulating(false);
+        self.net.stop_session();
+        if let Some(b) = self.bridge.as_mut() {
+            b.shutdown();
+        }
+        if let Some(h) = self.harness.as_mut() {
+            h.shutdown();
+        }
+    }
+
+    fn publish_snapshots(&self) {
+        let net_status = self.net.build_netplay_status_json();
+        let online_status = self
+            .bridge
+            .as_ref()
+            .map(|b| b.online_status_json())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let mods_status = self
+            .bridge
+            .as_ref()
+            .map(|b| b.mods_status_json())
+            .unwrap_or_else(|| serde_json::json!({"kind": "none", "state": "none"}));
+        if let Some(b) = &self.bridge {
+            b.update_session_telemetry(self.net.build_session_json(), self.net.probe_state());
+        }
+        if let Some(h) = &self.harness {
+            h.update_snapshots(HarnessSnapshots {
+                game_crc: self.game_crc.clone(),
+                build_hash: self.build_hash.clone(),
+                boot_frame: self.boot_frame,
+                sim_frame: self.sim_frame,
+                ram_hash: self.store.last_ram_hash,
+                core_hash: self.store.last_core_hash,
+                audio_muted: self.mute_audio,
+                rollback_active: self.store.mem.is_armed() || self.net.is_connected(),
+                netplay_status: net_status,
+                online_status,
+                mods_status,
+                rollback_timings: self.store.timings.to_json(),
+            });
+        }
+    }
+
+    fn drain_bridge_events(&mut self) {
+        let Some(bridge) = self.bridge.as_ref() else {
+            return;
+        };
+        for ev in bridge.drain_events() {
+            match ev {
+                BridgeEvent::RoomMembersUpdated {
+                    local_slot,
+                    members,
+                    mm_host,
+                    mm_port,
+                    token,
+                    probed,
+                } => {
+                    self.net.update_room_members(
+                        local_slot, &members, &mm_host, mm_port, &token, probed,
+                    );
+                }
+                BridgeEvent::InputDelayChanged(delay) => {
+                    self.net.set_input_delay(delay);
+                }
+                BridgeEvent::RoomLeft => {
+                    self.net.stop_session();
+                }
+            }
+        }
+    }
+
+    fn drain_harness_commands(&mut self, device: &device::Device) {
+        let Some(harness) = self.harness.as_ref() else {
+            return;
+        };
+        let cmds = harness.drain_commands();
+        for req in cmds {
+            let reply = match req.cmd {
+                EmuCommand::ReadU32 { addr } => {
+                    let phys = (addr & 0x1FFF_FFFF) as usize;
+                    if phys + 4 <= device.rdram.mem.len() {
+                        let val = u32::from_ne_bytes(
+                            device.rdram.mem[phys..phys + 4].try_into().unwrap(),
+                        );
+                        Ok(serde_json::json!({
+                            "value": val,
+                            "hex": format!("{val:#010x}"),
+                        }))
+                    } else {
+                        Err(format!("address {addr:#010x} out of RDRAM bounds"))
+                    }
+                }
+                EmuCommand::HashMem { addr, len } => {
+                    let phys = (addr & 0x1FFF_FFFF) as usize;
+                    let n = len as usize;
+                    if phys + n <= device.rdram.mem.len() {
+                        let digest = Sha256::digest(&device.rdram.mem[phys..phys + n]);
+                        let mut hex = String::with_capacity(64);
+                        for b in digest {
+                            use std::fmt::Write;
+                            let _ = write!(&mut hex, "{b:02x}");
+                        }
+                        Ok(serde_json::json!({"sha256": hex, "len": n}))
+                    } else {
+                        Err(format!("range {addr:#010x}+{len} out of RDRAM bounds"))
+                    }
+                }
+                EmuCommand::ModsRequest { args } => {
+                    if let Some(b) = &self.bridge {
+                        b.handle_mods_request(&args)
+                            .map(|()| serde_json::json!({"ok": true}))
+                    } else {
+                        Err("BrawlOnline mods room not active".to_string())
+                    }
+                }
+                EmuCommand::NetplayHost {
+                    port,
+                    peer_host,
+                    peer_port,
+                    delay,
+                    start_frame,
+                } => self
+                    .net
+                    .configure_direct_host(port, &peer_host, peer_port, delay, start_frame)
+                    .map(|()| self.net.build_netplay_status_json()),
+                EmuCommand::NetplayJoin {
+                    port,
+                    host,
+                    peer_port,
+                    slot,
+                    delay,
+                    start_frame,
+                } => self
+                    .net
+                    .configure_direct_join(port, &host, peer_port, slot, delay, start_frame)
+                    .map(|()| self.net.build_netplay_status_json()),
+                EmuCommand::NetplayStart => self
+                    .net
+                    .request_direct_start()
+                    .map(|()| serde_json::json!({"started": true})),
+                EmuCommand::NetplayLeave => {
+                    self.net.stop_session();
+                    Ok(serde_json::json!({"left": true}))
+                }
+            };
+            let _ = req.reply_tx.send(reply);
+        }
+    }
+
+    fn apply_advance_op(&mut self, op: AdvanceOp) {
+        self.current_inputs = Some(op.inputs);
+        self.sim_frame = op.frame;
+        self.replaying_audio = op.rolling_back || (op.frame <= self.max_audio_frame);
+        if !op.rolling_back {
+            self.max_audio_frame = self.max_audio_frame.max(op.frame);
+        }
+        self.set_resimulating(op.rolling_back);
+        self.last_resim_start = if op.rolling_back {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        self.active_op = Some(op);
+    }
 }
 
-/// True when either legacy GGRS netplay or the BrawlOnline rollback engine is resimulating.
+#[inline]
+fn fold_checksum32(ram_hash: u64, core_hash: u64) -> u32 {
+    let combined = ram_hash ^ core_hash;
+    (combined ^ (combined >> 32)) as u32
+}
+
+/// True when the rollback engine is currently resimulating rolled-back frames.
 #[inline]
 pub fn is_resimulating(device: &device::Device) -> bool {
+    device.rollback.as_ref().is_some_and(|r| r.resimulating)
+}
+
+/// True when the rollback engine owns 60 Hz frame pacing (`gekko_frames_ahead()` loop).
+#[inline]
+pub fn owns_pacing(device: &device::Device) -> bool {
     device
         .rollback
         .as_ref()
-        .is_some_and(|r| r.resimulating)
+        .is_some_and(|r| r.net.is_connected())
 }
 
 /// True when audio output should be suppressed (replaying already-submitted audio or muted).
@@ -306,6 +753,17 @@ pub fn suppress_audio(device: &device::Device) -> bool {
         .rollback
         .as_ref()
         .is_some_and(|r| r.replaying_audio || r.mute_audio)
+}
+
+/// Deterministic controller connection mask for rollback netplay sessions.
+#[inline]
+pub fn controller_connected(device: &device::Device, port: usize) -> Option<bool> {
+    let rb = device.rollback.as_ref()?;
+    if rb.is_netplay_mode() {
+        Some(rb.net.is_slot_connected(port))
+    } else {
+        None
+    }
 }
 
 /// Optional deterministic input override for controller channel `0..4`.
@@ -327,13 +785,151 @@ pub fn on_frame_boundary(device: &mut device::Device) {
         return;
     };
 
-    if let Some(t0) = rb.last_resim_start.take() {
-        rb.timings.record_resim_frame(t0.elapsed().as_secs_f64() * 1e3);
+    if rb.bridge.as_ref().is_some_and(|b| b.take_quit_request())
+        || rb.harness.as_ref().is_some_and(|h| h.take_quit_request())
+    {
+        rb.shutdown();
+        device.cpu.running = false;
+        device.rollback = Some(rb);
+        return;
     }
 
-    // Drive local synthetic rollback self-test if configured (`GOPHER64_ROLLBACK_TEST=<depth>`).
+    rb.drain_bridge_events();
+    rb.drain_harness_commands(device);
+
+    if let Some(t0) = rb.last_resim_start.take() {
+        rb.store
+            .timings
+            .record_resim_frame(t0.elapsed().as_secs_f64() * 1e3);
+    }
+
+    // Complete deferred GekkoSaveEvent attached to the frame that just finished executing.
+    if let Some(finished) = rb.active_op.take()
+        && let Some((save_frame, checksum_ptr)) = finished.save_after
+    {
+        let (_id, ram_h, core_h) = rb.save_frame(device, save_frame);
+        if !checksum_ptr.is_null() {
+            unsafe { *checksum_ptr = fold_checksum32(ram_h, core_h) };
+        }
+    }
+
+    // If a rollback resimulation batch still has frames queued, pop and execute the next one immediately!
+    if let Some(next_op) = rb.pending_ops.pop_front() {
+        rb.apply_advance_op(next_op);
+        device.rollback = Some(rb);
+        return;
+    }
+
+    // Live frame boundary reached.
+    rb.boot_frame += 1;
+    rb.publish_snapshots();
+
+    // Harness pause / frame_advance gate
+    if rb.harness.is_some() {
+        loop {
+            if rb.harness.as_ref().is_some_and(|h| h.take_quit_request()) {
+                rb.shutdown();
+                device.cpu.running = false;
+                device.rollback = Some(rb);
+                return;
+            }
+            rb.drain_harness_commands(device);
+            let paused = rb.harness.as_ref().is_some_and(|h| h.should_wait_paused());
+            if !paused || !device.cpu.running {
+                break;
+            }
+            rb.net.poll_network();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    // Built-in local rollback determinism self-test (`GOPHER64_ROLLBACK_TEST=<depth>`).
     if rb.self_test.is_some() {
         handle_self_test_boundary(&mut rb, device);
+        device.rollback = Some(rb);
+        return;
+    }
+
+    // Auto-start GekkoNet session once `start_boot_frame` & peers are ready.
+    if !rb.net.is_connected() && rb.net.should_auto_start_at_boundary(rb.boot_frame) {
+        let (_id, s0_ram, s0_core) = rb.save_frame(device, -1);
+        let fp = rb.fingerprint.clone();
+        if let Err(e) = rb.net.start_session(&fp, s0_ram, s0_core, 20_000) {
+            eprintln!("[RollbackNet] start_session failed: {e}");
+            rb.net.stop_session();
+        }
+        rb.publish_snapshots();
+    }
+
+    if rb.net.is_connected() {
+        let local_slot = rb.net.local_slot();
+        let cur_boot_frame = rb.boot_frame;
+
+        // Pace to 60 Hz (with `gekko_frames_ahead()` adjustment) while emitting subframe `'S'` suggestions!
+        let harness_ref = rb.harness.as_ref();
+        rb.net.pace_and_sample_subframe(|phase| {
+            if let Some(h) = harness_ref
+                && let Some(inj) = h.try_get_injected_input(local_slot, cur_boot_frame, phase)
+            {
+                return inj;
+            }
+            ui::input::get(&mut device.ui, local_slot)
+        });
+
+        let local_input = if let Some(h) = rb.harness.as_ref()
+            && let Some(inj) = h.try_get_injected_input(local_slot, cur_boot_frame, 1.0)
+        {
+            inj
+        } else {
+            ui::input::get(&mut device.ui, local_slot)
+        };
+
+        let stepped = rb.net.step_session(
+            local_input,
+            |ev| match ev {
+                net::StepEvent::Save {
+                    frame,
+                    checksum_out,
+                } => {
+                    let (_id, ram_h, core_h) = rb.store.save_frame(device, frame);
+                    if !checksum_out.is_null() {
+                        unsafe { *checksum_out = fold_checksum32(ram_h, core_h) };
+                    }
+                }
+                net::StepEvent::Load { frame } => {
+                    if rb.store.load_frame(device, frame) {
+                        rb.sim_frame = frame;
+                    }
+                }
+            },
+            &mut rb.pending_ops,
+        );
+        let confirmed = rb.net.confirmed_gekko_frame();
+
+        if confirmed >= 4 {
+            rb.store.prune_older_than(confirmed - 4);
+        }
+
+        if stepped && let Some(first_op) = rb.pending_ops.pop_front() {
+            rb.apply_advance_op(first_op);
+        } else {
+            rb.set_resimulating(false);
+            rb.replaying_audio = false;
+        }
+        rb.publish_snapshots();
+    } else if let Some(h) = rb.harness.as_ref() {
+        // Offline harness mode: apply any `pad_set` / `pad_script` overrides cleanly.
+        let mut any = false;
+        let mut arr = [ui::input::InputData::default(); 4];
+        for (ch, slot) in arr.iter_mut().enumerate() {
+            if let Some(inj) = h.try_get_injected_input(ch, rb.boot_frame, 0.0) {
+                *slot = inj;
+                any = true;
+            } else {
+                *slot = ui::input::get(&mut device.ui, ch);
+            }
+        }
+        rb.current_inputs = if any { Some(arr) } else { None };
     }
 
     device.rollback = Some(rb);
@@ -341,31 +937,20 @@ pub fn on_frame_boundary(device: &mut device::Device) {
 
 fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Device) {
     let cur_frame = rb.sim_frame;
-
-    // 1. Capture snapshot at current frame boundary.
     let (_snap_id, ram_hash, core_hash) = rb.save_frame(device, cur_frame);
-
     let st = rb.self_test.as_mut().unwrap();
 
-    // Case A: currently inside a resimulation pass (`RunB`), verifying bit-exact determinism!
     if let Some(idx) = st.resim_idx {
         let (exp_frame, exp_ram, exp_core, _) = st.run_a[idx];
         if exp_frame != cur_frame || exp_ram != ram_hash || exp_core != core_hash {
             st.mismatches += 1;
             eprintln!(
                 "[ROLLBACK-TEST] MISMATCH at frame={} (step {}/{}): ram={:#018x} (exp {:#018x}) core={:#018x} (exp {:#018x})",
-                cur_frame,
-                idx,
-                st.depth,
-                ram_hash,
-                exp_ram,
-                core_hash,
-                exp_core
+                cur_frame, idx, st.depth, ram_hash, exp_ram, core_hash, exp_core
             );
         }
 
         if idx + 1 < st.run_a.len() {
-            // Advance to next resim frame: `run_a[idx].3` produced state `run_a[idx + 1]`.
             let next_idx = idx + 1;
             let next_inputs = st.run_a[idx].3;
             st.resim_idx = Some(next_idx);
@@ -373,7 +958,6 @@ fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Devic
             rb.current_inputs = Some(next_inputs);
             rb.sim_frame = cur_frame + 1;
             rb.replaying_audio = rb.sim_frame <= rb.max_audio_frame;
-            // Keep RDP skipped for all intermediate resim frames; render normally on the final frame.
             rb.set_resimulating(!is_last_resim);
             rb.last_resim_start = if !is_last_resim {
                 Some(Instant::now())
@@ -383,7 +967,6 @@ fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Devic
             return;
         }
 
-        // Finished entire `RunB` cycle!
         st.resim_idx = None;
         st.run_a.clear();
         st.cycles_passed += 1;
@@ -395,7 +978,7 @@ fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Devic
         rb.replaying_audio = false;
 
         if cycles == 1 || cycles.is_multiple_of(5) {
-            let t = &rb.timings;
+            let t = &rb.store.timings;
             let avg_snap = if t.snapshots > 0 {
                 t.total_snap_us / t.snapshots as f64
             } else {
@@ -438,7 +1021,6 @@ fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Devic
         }
     }
 
-    // Case B: normal `RunA` execution (recording inputs + hashes during a test window).
     let st = rb.self_test.as_mut().unwrap();
     if cur_frame >= st.warmup_frames {
         if st.run_a.is_empty() && (cur_frame - st.warmup_frames) % st.interval == 0 {
@@ -457,9 +1039,6 @@ fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Devic
             st.run_a.push((cur_frame, ram_hash, core_hash, inputs));
 
             if st.run_a.len() as i32 > st.depth {
-                // We now have `depth + 1` points: `[base, base+1, ..., base+depth]`.
-                // Roll back to `cycle_start_frame` and re-simulate frames `base+1 ..= base+depth`!
-                // `run_a[0].3` are the inputs that produced state `run_a[1]`.
                 let base_frame = st.cycle_start_frame;
                 let next_inputs = st.run_a[0].3;
                 st.resim_idx = Some(1);

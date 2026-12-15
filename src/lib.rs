@@ -121,6 +121,69 @@ pub struct Args {
         help = "Password for RetroAchievements"
     )]
     pub ra_password: Option<String>,
+    #[arg(
+        long = "rollback-netplay",
+        help = "Arm deterministic BrawlOnline-style rollback engine"
+    )]
+    pub rollback_netplay: bool,
+    #[arg(
+        long = "machine-session",
+        value_name = "JSON",
+        help = "Direct 2-4P BrawlOnline whole-machine session JSON"
+    )]
+    pub machine_session: Option<String>,
+    #[arg(
+        long = "mods-room",
+        value_name = "JSON",
+        help = "BrawlOnline --mods-room JSON config"
+    )]
+    pub mods_room: Option<String>,
+    #[arg(
+        long = "user-dir",
+        value_name = "DIR",
+        help = "BrawlOnline <User> directory containing Online/ handoff files"
+    )]
+    pub user_dir: Option<std::path::PathBuf>,
+    #[arg(
+        long = "online-dir",
+        value_name = "DIR",
+        help = "Direct path to BrawlOnline Online/ directory"
+    )]
+    pub online_dir: Option<std::path::PathBuf>,
+    #[arg(
+        long = "mm-host",
+        value_name = "HOST",
+        help = "Override BrawlOnline matchmaking host (default: mm.brawlonline.net)"
+    )]
+    pub mm_host: Option<String>,
+    #[arg(
+        long = "mm-port",
+        value_name = "PORT",
+        help = "Override BrawlOnline matchmaking port (default: 43113)"
+    )]
+    pub mm_port: Option<u16>,
+    #[arg(
+        long = "use-dev-server",
+        help = "Point BrawlOnline matchmaking to 127.0.0.1:43113"
+    )]
+    pub use_dev_server: bool,
+    #[arg(
+        long = "input-delay",
+        value_name = "FRAMES",
+        help = "Override local GekkoNet input delay (0..9)"
+    )]
+    pub input_delay: Option<u8>,
+    #[arg(
+        long = "harness-port",
+        value_name = "PORT",
+        help = "Start BrawlOnline v1 JSON-over-TCP automation harness on 127.0.0.1:<port>"
+    )]
+    pub harness_port: Option<u16>,
+    #[arg(
+        long = "mute-audio",
+        help = "Mute host audio output while keeping guest audio deterministic"
+    )]
+    pub mute_audio: bool,
 }
 
 #[cfg(feature = "gui")]
@@ -219,6 +282,31 @@ pub fn run(args: Args, arg_count: usize) -> std::io::Result<()> {
         let disable_expansion_pak = args
             .disable_expansion_pak
             .unwrap_or(device.ui.config.emulation.disable_expansion_pak);
+
+        let rdram_size = if disable_expansion_pak {
+            0x400000
+        } else {
+            device.rdram.size
+        };
+        let rollback_cfg = rollback::RollbackLaunchConfig {
+            enabled: args.rollback_netplay,
+            machine_session_json: args.machine_session,
+            mods_room_json: args.mods_room,
+            user_dir: args.user_dir,
+            online_dir: args.online_dir,
+            mm_host: args.mm_host,
+            mm_port: args.mm_port,
+            use_dev_server: args.use_dev_server,
+            input_delay: args.input_delay,
+            harness_port: args.harness_port,
+            mute_audio: args.mute_audio,
+        };
+        device.rollback = rollback::RollbackEngine::from_config(
+            &rollback_cfg,
+            &rom_contents,
+            rdram_size,
+            overclock,
+        );
 
         let mut shutdown_tx = None;
         let mut usb_handle = None;

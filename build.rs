@@ -1,6 +1,7 @@
 fn main() {
     println!("cargo::rerun-if-changed=parallel-rdp");
     println!("cargo::rerun-if-changed=retroachievements");
+    println!("cargo::rerun-if-changed=third_party");
     println!("cargo::rerun-if-changed=src/compat");
     println!("cargo::rerun-if-changed=data/translations");
     println!("cargo::rerun-if-changed=data/ui");
@@ -163,6 +164,94 @@ fn main() {
     rdp_build.compile("parallel-rdp");
     retroachievements_build.compile("retroachievements");
 
+    // Vendored BrawlOnline GekkoNet (static, no-ASIO, C++20)
+    let mut gekko_build = cc::Build::new();
+    gekko_build
+        .cpp(true)
+        .std("c++20")
+        .warnings(false)
+        .define("GEKKONET_STATIC", None)
+        .define("GEKKONET_NO_ASIO", None)
+        .include("third_party/gekkonet/GekkoLib/include")
+        .include("third_party/gekkonet/GekkoLib/include/private")
+        .include("third_party/gekkonet/GekkoLib/thirdparty")
+        .file("third_party/gekkonet/GekkoLib/src/backend.cpp")
+        .file("third_party/gekkonet/GekkoLib/src/event.cpp")
+        .file("third_party/gekkonet/GekkoLib/src/game_session.cpp")
+        .file("third_party/gekkonet/GekkoLib/src/gekkonet.cpp")
+        .file("third_party/gekkonet/GekkoLib/src/input.cpp")
+        .file("third_party/gekkonet/GekkoLib/src/net.cpp")
+        .file("third_party/gekkonet/GekkoLib/src/player.cpp")
+        .file("third_party/gekkonet/GekkoLib/src/replay.cpp")
+        .file("third_party/gekkonet/GekkoLib/src/replay_session.cpp")
+        .file("third_party/gekkonet/GekkoLib/src/spectator_session.cpp")
+        .file("third_party/gekkonet/GekkoLib/src/storage.cpp")
+        .file("third_party/gekkonet/GekkoLib/src/stress_session.cpp")
+        .file("third_party/gekkonet/GekkoLib/src/sync.cpp")
+        .flag(opt_flag)
+        .flag("-flto=thin");
+    gekko_build.compile("gekkonet");
+
+    // Vendored BrawlOnline ENet 1.3 + IPv6 (ENET_BRAWL_IPV6=1)
+    let mut enet_build = cc::Build::new();
+    let mut enet_v4_build = cc::Build::new();
+    for b in [&mut enet_build, &mut enet_v4_build] {
+        b.warnings(false)
+            .define("ENET_BRAWL_IPV6", Some("1"))
+            .include("third_party/brawlonline/enet/enet/include")
+            .include("third_party/brawlonline/enet/ipv6")
+            .flag(opt_flag)
+            .flag("-flto=thin");
+        if os != "windows" {
+            b.define("HAS_FCNTL", Some("1"))
+                .define("HAS_POLL", Some("1"))
+                .define("HAS_GETADDRINFO", Some("1"))
+                .define("HAS_GETNAMEINFO", Some("1"))
+                .define("HAS_INET_PTON", Some("1"))
+                .define("HAS_INET_NTOP", Some("1"))
+                .define("HAS_MSGHDR_FLAGS", Some("1"))
+                .define("HAS_SOCKLEN_T", Some("1"));
+            if os == "linux" {
+                b.define("HAS_GETHOSTBYNAME_R", Some("1"))
+                    .define("HAS_GETHOSTBYADDR_R", Some("1"));
+            }
+        }
+    }
+    enet_build
+        .file("third_party/brawlonline/enet/enet/callbacks.c")
+        .file("third_party/brawlonline/enet/enet/compress.c")
+        .file("third_party/brawlonline/enet/enet/host.c")
+        .file("third_party/brawlonline/enet/enet/list.c")
+        .file("third_party/brawlonline/enet/enet/packet.c")
+        .file("third_party/brawlonline/enet/enet/peer.c")
+        .file("third_party/brawlonline/enet/enet/protocol.c")
+        .file("third_party/brawlonline/enet/ipv6/enet_ipv6.c");
+    for (orig, renamed) in [
+        ("enet_socket_create", "enet_v4_socket_create"),
+        ("enet_socket_bind", "enet_v4_socket_bind"),
+        ("enet_socket_get_address", "enet_v4_socket_get_address"),
+        ("enet_socket_connect", "enet_v4_socket_connect"),
+        ("enet_socket_send", "enet_v4_socket_send"),
+        ("enet_socket_receive", "enet_v4_socket_receive"),
+        ("enet_socket_destroy", "enet_v4_socket_destroy"),
+        ("enet_address_set_host_ip", "enet_v4_address_set_host_ip"),
+        ("enet_address_set_host", "enet_v4_address_set_host"),
+        ("enet_address_get_host_ip", "enet_v4_address_get_host_ip"),
+        ("enet_address_get_host", "enet_v4_address_get_host"),
+    ] {
+        enet_v4_build.define(orig, Some(renamed));
+    }
+    if os == "windows" {
+        enet_v4_build.file("third_party/brawlonline/enet/enet/win32.c");
+        println!("cargo:rustc-link-lib=ws2_32");
+        println!("cargo:rustc-link-lib=winmm");
+    } else {
+        enet_v4_build.file("third_party/brawlonline/enet/enet/unix.c");
+    }
+    // Compile `enet` before `enet_v4` so link order resolves enet_ipv6 -> enet_v4_*.
+    enet_build.compile("enet");
+    enet_v4_build.compile("enet_v4");
+
     let out_path = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
     let mut retroachievements_builder = bindgen::Builder::default()
@@ -227,6 +316,36 @@ fn main() {
     parallel_bindings
         .write_to_file(out_path.join("parallel_bindings.rs"))
         .expect("Couldn't write bindings!");
+
+    let gekkonet_bindings = bindgen::Builder::default()
+        .header("third_party/gekkonet/GekkoLib/include/gekkonet.h")
+        .clang_arg("-DGEKKONET_STATIC")
+        .clang_arg("-DGEKKONET_NO_ASIO")
+        .allowlist_function("gekko_.*")
+        .allowlist_type("Gekko.*")
+        .prepend_enum_name(false)
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        .generate()
+        .expect("Unable to generate gekkonet bindings");
+    gekkonet_bindings
+        .write_to_file(out_path.join("gekkonet_bindings.rs"))
+        .expect("Couldn't write gekkonet bindings!");
+
+    let enet_bindings = bindgen::Builder::default()
+        .header("third_party/brawlonline/enet/ipv6/enet_ipv6.h")
+        .clang_arg("-Ithird_party/brawlonline/enet/enet/include")
+        .clang_arg("-Ithird_party/brawlonline/enet/ipv6")
+        .clang_arg("-DENET_BRAWL_IPV6=1")
+        .allowlist_function("enet_.*")
+        .allowlist_type("ENet.*")
+        .allowlist_var("ENET_.*")
+        .prepend_enum_name(false)
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        .generate()
+        .expect("Unable to generate enet bindings");
+    enet_bindings
+        .write_to_file(out_path.join("enet_bindings.rs"))
+        .expect("Couldn't write enet bindings!");
 
     if arch == "aarch64" {
         let simd_bindings = bindgen::Builder::default()

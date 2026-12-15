@@ -68,9 +68,22 @@ pub fn run_game(
     // rdram pointer is shared with parallel-rdp and retroachievements
     rdram::init(device);
 
-    ui::video::init(device, netplay_config.is_some());
+    if device.rollback.is_none() {
+        device.rollback = crate::rollback::RollbackEngine::from_config(
+            &crate::rollback::RollbackLaunchConfig::default(),
+            rom_contents,
+            device.rdram.size,
+            device.cpu.overclock,
+        );
+    }
+
+    let rollback_netplay = device
+        .rollback
+        .as_ref()
+        .is_some_and(|r| r.is_netplay_mode());
+    ui::video::init(device, netplay_config.is_some() || rollback_netplay);
     ui::audio::init(device);
-    ui::input::init(device, netplay_config.is_some());
+    ui::input::init(device, netplay_config.is_some() || rollback_netplay);
 
     // must be after video init
     if let Some(netplay_config) = &netplay_config {
@@ -124,7 +137,13 @@ pub fn run_game(
 
     retroachievements::unload_game(discord_watch_tx, discord_handle);
 
-    ui::storage::write_saves(device);
+    if !rollback_netplay {
+        ui::storage::write_saves(device);
+    }
+
+    if let Some(rb) = &mut device.rollback {
+        rb.shutdown();
+    }
 
     if let Some(netplay) = &mut device.netplay {
         netplay::close(netplay);
@@ -140,7 +159,9 @@ fn set_rng() -> rand::rngs::Xoshiro256PlusPlus {
 }
 
 fn init_rng_rtc(device: &mut Device, fixed_rng_seed: Option<u64>) {
-    let mut rng_seed = fixed_rng_seed.unwrap_or_else(|| set_rng().next_u64());
+    let mut rng_seed = fixed_rng_seed
+        .or_else(|| device.rollback.as_ref().map(|r| r.net.rng_seed))
+        .unwrap_or_else(|| set_rng().next_u64());
     if let Some(netplay) = &mut device.netplay {
         if netplay.player_number == 0 {
             netplay::send_rng(netplay, rng_seed);
@@ -150,10 +171,14 @@ fn init_rng_rtc(device: &mut Device, fixed_rng_seed: Option<u64>) {
     }
     device.rng = rand::rngs::Xoshiro256PlusPlus::seed_from_u64(rng_seed);
 
-    device.cart.rtc_timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
+    device.cart.rtc_timestamp = if let Some(rb) = &device.rollback {
+        rb.net.rtc
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
     if let Some(netplay) = &mut device.netplay {
         if netplay.player_number == 0 {
             netplay::send_rtc(netplay, device.cart.rtc_timestamp);
@@ -576,11 +601,7 @@ impl Device {
                 enabled: false,
             },
             jit: crate::jit::JitState::default(),
-            rollback: if with_ui {
-                crate::rollback::RollbackEngine::from_env()
-            } else {
-                None
-            },
+            rollback: None,
         })
     }
 }

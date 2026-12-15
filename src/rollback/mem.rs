@@ -163,6 +163,39 @@ impl RdramDeltaTracker {
         }
     }
 
+    #[inline]
+    fn diff_dirty_page(
+        page: usize,
+        rdram: &[u8],
+        shadow: &mut [u8],
+        hash: &mut u64,
+        undos: &mut Vec<GranuleUndo>,
+    ) -> usize {
+        let page_off = page * PAGE_SIZE;
+        let live_g = rdram[page_off..page_off + PAGE_SIZE]
+            .as_chunks::<GRANULE_SIZE>()
+            .0;
+        let shad_g = shadow[page_off..page_off + PAGE_SIZE]
+            .as_chunks_mut::<GRANULE_SIZE>()
+            .0;
+        let mut dirty_granules = 0usize;
+        for gi in 0..GRANULES_PER_PAGE {
+            if live_g[gi] != shad_g[gi] {
+                let off = (page_off + gi * GRANULE_SIZE) as u32;
+                let old_bytes = shad_g[gi];
+                let new_bytes = live_g[gi];
+                *hash ^= hash_granule(off, &old_bytes) ^ hash_granule(off, &new_bytes);
+                shad_g[gi] = new_bytes;
+                undos.push(GranuleUndo {
+                    offset: off,
+                    old_bytes,
+                });
+                dirty_granules += 1;
+            }
+        }
+        dirty_granules
+    }
+
     /// Capture all changes since the previous snapshot into a new delta log, update `shadow`
     /// and the incremental `ram_hash`, and clear `dirty`.
     pub fn snapshot(
@@ -192,53 +225,31 @@ impl RdramDeltaTracker {
                 if ((flags >> (lane * 8)) & 0xFF) == 0 {
                     continue;
                 }
-                let page = base_page + lane;
                 dirty_pages += 1;
-                let page_off = page * PAGE_SIZE;
-                let live_page = &rdram[page_off..page_off + PAGE_SIZE];
-                let shad_page = &mut self.shadow[page_off..page_off + PAGE_SIZE];
-
-                let live_g = live_page.as_chunks::<GRANULE_SIZE>().0;
-                let shad_g = shad_page.as_chunks_mut::<GRANULE_SIZE>().0;
-                for gi in 0..GRANULES_PER_PAGE {
-                    if live_g[gi] != shad_g[gi] {
-                        let off = (page_off + gi * GRANULE_SIZE) as u32;
-                        let old_bytes = shad_g[gi];
-                        let new_bytes = live_g[gi];
-                        hash ^= hash_granule(off, &old_bytes) ^ hash_granule(off, &new_bytes);
-                        shad_g[gi] = new_bytes;
-                        log.undos.push(GranuleUndo { offset: off, old_bytes });
-                        dirty_granules += 1;
-                    }
-                }
+                dirty_granules += Self::diff_dirty_page(
+                    base_page + lane,
+                    rdram,
+                    &mut self.shadow,
+                    &mut hash,
+                    &mut log.undos,
+                );
             }
         }
 
         // Handle any trailing pages if `num_pages` is not a multiple of 8.
-        for page in (word_count * 8)..num_pages {
-            if dirty[page] == 0 {
+        for (page, flag) in dirty
+            .iter_mut()
+            .enumerate()
+            .take(num_pages)
+            .skip(word_count * 8)
+        {
+            if *flag == 0 {
                 continue;
             }
-            dirty[page] = 0;
+            *flag = 0;
             dirty_pages += 1;
-            let page_off = page * PAGE_SIZE;
-            let live_g = rdram[page_off..page_off + PAGE_SIZE]
-                .as_chunks::<GRANULE_SIZE>()
-                .0;
-            let shad_g = self.shadow[page_off..page_off + PAGE_SIZE]
-                .as_chunks_mut::<GRANULE_SIZE>()
-                .0;
-            for gi in 0..GRANULES_PER_PAGE {
-                if live_g[gi] != shad_g[gi] {
-                    let off = (page_off + gi * GRANULE_SIZE) as u32;
-                    let old_bytes = shad_g[gi];
-                    let new_bytes = live_g[gi];
-                    hash ^= hash_granule(off, &old_bytes) ^ hash_granule(off, &new_bytes);
-                    shad_g[gi] = new_bytes;
-                    log.undos.push(GranuleUndo { offset: off, old_bytes });
-                    dirty_granules += 1;
-                }
-            }
+            dirty_granules +=
+                Self::diff_dirty_page(page, rdram, &mut self.shadow, &mut hash, &mut log.undos);
         }
 
         self.ram_hash = hash;
@@ -293,9 +304,14 @@ impl RdramDeltaTracker {
                 live_dirty_pages += 1;
             }
         }
-        for page in (word_count * 8)..num_pages {
-            if dirty[page] != 0 {
-                dirty[page] = 0;
+        for (page, flag) in dirty
+            .iter_mut()
+            .enumerate()
+            .take(num_pages)
+            .skip(word_count * 8)
+        {
+            if *flag != 0 {
+                *flag = 0;
                 let off = page * PAGE_SIZE;
                 rdram[off..off + PAGE_SIZE].copy_from_slice(&self.shadow[off..off + PAGE_SIZE]);
                 on_rdram_restored(off as u32, PAGE_SIZE as u32);
@@ -378,8 +394,8 @@ impl RdramDeltaTracker {
     ) -> usize {
         let num_pages = (rdram.len() / PAGE_SIZE).min(CPU_JIT_PAGES);
         let mut bad = 0usize;
-        for page in 0..num_pages {
-            if dirty[page] != 0 {
+        for (page, &flag) in dirty.iter().enumerate().take(num_pages) {
+            if flag != 0 {
                 continue;
             }
             let off = page * PAGE_SIZE;
@@ -392,6 +408,12 @@ impl RdramDeltaTracker {
             }
         }
         bad
+    }
+}
+
+impl Default for RdramDeltaTracker {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -438,18 +460,28 @@ mod tests {
         dirty[0x8000 >> 12] = 1;
 
         // Restore to S1 -> must match snap1_bytes and h1 exactly
-        let r1 = tracker.restore(s1, &mut rdram, &mut dirty, |_, _| {}).unwrap();
+        let r1 = tracker
+            .restore(s1, &mut rdram, &mut dirty, |_, _| {})
+            .unwrap();
         assert_eq!(r1.live_dirty_pages, 1);
         assert_eq!(r1.logs_rewound, 1);
         assert_eq!(rdram, snap1_bytes);
         assert_eq!(tracker.ram_hash(), h1);
-        assert_eq!(tracker.ram_hash(), RdramDeltaTracker::compute_full_hash(&rdram));
+        assert_eq!(
+            tracker.ram_hash(),
+            RdramDeltaTracker::compute_full_hash(&rdram)
+        );
 
         // Repeated restore to S0 -> must match snap0_bytes and h0 exactly
-        let r0 = tracker.restore(s0, &mut rdram, &mut dirty, |_, _| {}).unwrap();
+        let r0 = tracker
+            .restore(s0, &mut rdram, &mut dirty, |_, _| {})
+            .unwrap();
         assert_eq!(r0.logs_rewound, 1);
         assert_eq!(rdram, snap0_bytes);
         assert_eq!(tracker.ram_hash(), h0);
-        assert_eq!(tracker.ram_hash(), RdramDeltaTracker::compute_full_hash(&rdram));
+        assert_eq!(
+            tracker.ram_hash(),
+            RdramDeltaTracker::compute_full_hash(&rdram)
+        );
     }
 }

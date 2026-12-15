@@ -237,6 +237,8 @@ pub fn process_ram(device: &mut device::Device) {
 fn controller_connected(device: &device::Device, port: usize) -> bool {
     if let Some(netplay) = &device.netplay {
         netplay.connected[port]
+    } else if let Some(connected) = crate::rollback::controller_connected(device, port) {
+        connected
     } else if let Some(playback) = &device.bk2_playback {
         playback.connected(port)
     } else {
