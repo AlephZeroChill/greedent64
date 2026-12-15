@@ -10,6 +10,123 @@ const NTSC_WIDESCREEN_WIDTH: i32 = 426;
 const NTSC_STANDARD_WIDTH: i32 = 320;
 const NTSC_HEIGHT: i32 = 240;
 
+const PIPELINE_CACHE_MAGIC: &[u8; 4] = b"G64P";
+const PIPELINE_CACHE_VERSION: u32 = 1;
+const PIPELINE_CACHE_HEADER_LEN: usize = 4 + 4 + 8 + 32;
+const MAX_PIPELINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+static LOADED_PIPELINE_CACHE_SHA: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+
+fn pipeline_cache_disabled() -> bool {
+    std::env::var_os("GREEDENT64_NO_PIPELINE_CACHE").is_some()
+        || std::env::var_os("GOPHER64_NO_PIPELINE_CACHE").is_some()
+}
+
+fn encode_pipeline_cache(payload: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
+    if payload.is_empty() || payload.len() > MAX_PIPELINE_CACHE_BYTES {
+        return None;
+    }
+    use sha2::Digest;
+    let digest: [u8; 32] = sha2::Sha256::digest(payload).into();
+    let mut out = Vec::with_capacity(PIPELINE_CACHE_HEADER_LEN + payload.len());
+    out.extend_from_slice(PIPELINE_CACHE_MAGIC);
+    out.extend_from_slice(&PIPELINE_CACHE_VERSION.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&digest);
+    out.extend_from_slice(payload);
+    Some((out, digest))
+}
+
+fn decode_pipeline_cache(raw: &[u8]) -> Option<(&[u8], [u8; 32])> {
+    if raw.len() < PIPELINE_CACHE_HEADER_LEN
+        || raw.len() > PIPELINE_CACHE_HEADER_LEN + MAX_PIPELINE_CACHE_BYTES
+    {
+        return None;
+    }
+    if &raw[0..4] != PIPELINE_CACHE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(raw[4..8].try_into().ok()?);
+    if version != PIPELINE_CACHE_VERSION {
+        return None;
+    }
+    let payload_len = u64::from_le_bytes(raw[8..16].try_into().ok()?) as usize;
+    if payload_len == 0
+        || payload_len > MAX_PIPELINE_CACHE_BYTES
+        || raw.len() != PIPELINE_CACHE_HEADER_LEN + payload_len
+    {
+        return None;
+    }
+    let expected_sha: [u8; 32] = raw[16..48].try_into().ok()?;
+    let payload = &raw[48..];
+    use sha2::Digest;
+    let actual_sha: [u8; 32] = sha2::Sha256::digest(payload).into();
+    if actual_sha != expected_sha {
+        return None;
+    }
+    Some((payload, actual_sha))
+}
+
+fn load_pipeline_cache_file(cache_dir: &std::path::Path) -> Option<(Vec<u8>, [u8; 32])> {
+    let cache_path = cache_dir.join("pipeline_cache.bin");
+    let meta = std::fs::metadata(&cache_path).ok()?;
+    if meta.len() as usize > PIPELINE_CACHE_HEADER_LEN + MAX_PIPELINE_CACHE_BYTES {
+        eprintln!(
+            "[Video] Ignoring oversized pipeline cache ({} bytes)",
+            meta.len()
+        );
+        return None;
+    }
+    let raw = std::fs::read(&cache_path).ok()?;
+    match decode_pipeline_cache(&raw) {
+        Some((payload, digest)) => Some((payload.to_vec(), digest)),
+        None => {
+            eprintln!("[Video] Pipeline cache failed integrity check; starting fresh");
+            None
+        }
+    }
+}
+
+fn save_pipeline_cache_file(cache_dir: &std::path::Path, payload: &[u8]) -> bool {
+    let Some((encoded, digest)) = encode_pipeline_cache(payload) else {
+        return false;
+    };
+    if let Ok(guard) = LOADED_PIPELINE_CACHE_SHA.lock()
+        && *guard == Some(digest)
+    {
+        return true;
+    }
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return false;
+    }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = cache_dir.join(format!("pipeline_cache.{}.{seq}.tmp", std::process::id()));
+    let final_path = cache_dir.join("pipeline_cache.bin");
+    if std::fs::write(&tmp_path, &encoded).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    if std::fs::rename(&tmp_path, &final_path).is_err() {
+        // On Windows, rename fails if destination already exists; remove and retry once.
+        #[cfg(target_os = "windows")]
+        let retried = {
+            let _ = std::fs::remove_file(&final_path);
+            std::fs::rename(&tmp_path, &final_path).is_ok()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let retried = false;
+        if !retried {
+            let _ = std::fs::remove_file(&tmp_path);
+            return false;
+        }
+    }
+    if let Ok(mut guard) = LOADED_PIPELINE_CACHE_SHA.lock() {
+        *guard = Some(digest);
+    }
+    true
+}
+
 fn build_gfx_info(device: &mut device::Device, netplay: bool) -> GFX_INFO {
     GFX_INFO {
         RDRAM: device.rdram.mem.as_mut_ptr(),
@@ -128,6 +245,20 @@ pub fn init(device: &mut device::Device, netplay: bool) {
 
     let gfx_info = build_gfx_info(device, netplay);
 
+    if let Ok(mut guard) = LOADED_PIPELINE_CACHE_SHA.lock() {
+        *guard = None;
+    }
+    if !pipeline_cache_disabled()
+        && let Some((cache_bytes, digest)) = load_pipeline_cache_file(&device.ui.dirs.cache_dir)
+    {
+        if let Ok(mut guard) = LOADED_PIPELINE_CACHE_SHA.lock() {
+            *guard = Some(digest);
+        }
+        unsafe { rdp_set_initial_pipeline_cache(cache_bytes.as_ptr(), cache_bytes.len()) };
+    } else {
+        unsafe { rdp_set_initial_pipeline_cache(std::ptr::null(), 0) };
+    }
+
     unsafe {
         let font_bytes = include_bytes!("../../data/ui/RobotoMono-Regular.ttf");
         if !rdp_init(
@@ -173,6 +304,15 @@ fn fps_counter(ui: &mut ui::Ui) {
 }
 
 pub fn close(ui: &ui::Ui) {
+    if !pipeline_cache_disabled() {
+        let cache_size = unsafe { rdp_get_pipeline_cache_size() };
+        if cache_size > 0 && cache_size <= MAX_PIPELINE_CACHE_BYTES {
+            let mut cache_bytes = vec![0u8; cache_size];
+            if unsafe { rdp_get_pipeline_cache_data(cache_bytes.as_mut_ptr(), cache_bytes.len()) } {
+                let _ = save_pipeline_cache_file(&ui.dirs.cache_dir, &cache_bytes);
+            }
+        }
+    }
     unsafe {
         rdp_close();
         sdl3_sys::video::SDL_DestroyWindow(ui.video.window);
@@ -325,4 +465,88 @@ pub fn onscreen_message(message: &str, milliseconds: MESSAGE_LENGTH) {
         let c_message = std::ffi::CString::new(message).unwrap();
         rdp_onscreen_message(c_message.as_ptr(), milliseconds)
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_cache_envelope_roundtrip_and_corruption() {
+        let payload: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+            .collect();
+        let (encoded, digest) = encode_pipeline_cache(&payload).expect("encode valid");
+        assert_eq!(encoded.len(), PIPELINE_CACHE_HEADER_LEN + payload.len());
+
+        let (decoded, decoded_sha) = decode_pipeline_cache(&encoded).expect("decode valid");
+        assert_eq!(decoded, payload.as_slice());
+        assert_eq!(decoded_sha, digest);
+
+        // Empty payload rejected
+        assert!(encode_pipeline_cache(&[]).is_none());
+
+        // Truncated header & truncated payload rejected
+        for cut in [0, 1, 4, 15, 47, 48, encoded.len() - 1] {
+            assert!(
+                decode_pipeline_cache(&encoded[..cut]).is_none(),
+                "expected rejection at truncation len={cut}"
+            );
+        }
+
+        // Trailing garbage rejected
+        let mut with_trailing = encoded.clone();
+        with_trailing.push(0xAA);
+        assert!(decode_pipeline_cache(&with_trailing).is_none());
+
+        // Single-bit flip in magic, version, length, sha256, and payload all rejected
+        for pos in [0, 4, 8, 16, 47, 48, encoded.len() / 2, encoded.len() - 1] {
+            let mut flipped = encoded.clone();
+            flipped[pos] ^= 0x01;
+            assert!(
+                decode_pipeline_cache(&flipped).is_none(),
+                "expected rejection for bit flip at offset {pos}"
+            );
+        }
+    }
+
+    #[test]
+    fn pipeline_cache_file_atomic_save_and_corrupt_recovery() {
+        let dir =
+            std::env::temp_dir().join(format!("greedent64-pcache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        if let Ok(mut g) = LOADED_PIPELINE_CACHE_SHA.lock() {
+            *g = None;
+        }
+        let p1 = b"vulkan-pipeline-cache-payload-v1";
+        assert!(save_pipeline_cache_file(&dir, p1));
+        let (loaded, _) = load_pipeline_cache_file(&dir).expect("load p1");
+        assert_eq!(loaded, p1);
+
+        // Overwrite with updated payload
+        let p2 = b"vulkan-pipeline-cache-payload-v2-extended";
+        assert!(save_pipeline_cache_file(&dir, p2));
+        let (loaded2, _) = load_pipeline_cache_file(&dir).expect("load p2");
+        assert_eq!(loaded2, p2);
+
+        // Corrupt on disk -> load cleanly returns None
+        let cache_file = dir.join("pipeline_cache.bin");
+        let mut raw = std::fs::read(&cache_file).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x80;
+        std::fs::write(&cache_file, &raw).unwrap();
+        assert!(load_pipeline_cache_file(&dir).is_none());
+
+        // Verify zero leftover .tmp files
+        let tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "leftover tmp files: {tmps:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

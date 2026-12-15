@@ -276,6 +276,7 @@ static bool display_challenge_indicator;
 
 static bool display_fps;
 static Vulkan::ImageHandle fps_image;
+static std::vector<uint8_t> g_initial_pipeline_cache;
 
 static std::queue<JoystickEvent> joystick_events;
 
@@ -599,6 +600,17 @@ bool rdp_init(void *_window, GFX_INFO _gfx_info, const void *font,
     LOGE("Failed to init parallel-rdp.\n");
     rdp_close();
     return false;
+  }
+
+  bool cache_ok = false;
+  if (!g_initial_pipeline_cache.empty()) {
+    cache_ok = wsi->get_device().init_pipeline_cache(
+        g_initial_pipeline_cache.data(), g_initial_pipeline_cache.size(), false);
+    g_initial_pipeline_cache.clear();
+    g_initial_pipeline_cache.shrink_to_fit();
+  }
+  if (!cache_ok) {
+    wsi->get_device().init_pipeline_cache(nullptr, 0, false);
   }
 
   rdp_new_processor();
@@ -1354,6 +1366,43 @@ void rdp_set_fps(uint32_t fps, uint32_t vis) {
     data->vis = vis;
     SDL_RunOnMainThread(rdp_set_fps_callback, data, false);
   }
+}
+
+void rdp_set_rollback_hud(const char *message) {
+  if (!wsi || !achievement_challenge_indicator_font) {
+    return;
+  }
+  if (!message || message[0] == '\0') {
+    } else {
+    rollback_hud_image = create_message_image(
+        wsi->get_device(), 0, achievement_challenge_indicator_font, message);
+  }
+}
+
+void rdp_set_initial_pipeline_cache(const uint8_t *data, size_t size) {
+  if (data && size > 0) {
+    g_initial_pipeline_cache.assign(data, data + size);
+  } else {
+    g_initial_pipeline_cache.clear();
+  }
+}
+
+size_t rdp_get_pipeline_cache_size() {
+  if (!wsi) {
+    return 0;
+  }
+  if (processor) {
+    processor->idle();
+  }
+  wsi->get_device().wait_idle();
+  return wsi->get_device().get_pipeline_cache_size();
+}
+
+bool rdp_get_pipeline_cache_data(uint8_t *data, size_t size) {
+  if (!wsi || !data || size == 0) {
+    return false;
+  }
+  return wsi->get_device().get_pipeline_cache_data(data, size);
 }
 
 static void update_challenge_indicator() {
