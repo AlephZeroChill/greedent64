@@ -8,8 +8,9 @@ All Greedent64-specific subsystems are cleanly isolated under `src/jit/`, `src/r
 
 ## Key Additions Over Upstream Gopher64
 
-- **Cross-Platform Cranelift CPU & RSP JITs (`src/jit/`)**: Direct-RDRAM fast-mem VR4300 CPU JIT and RSP SU/VU JIT targeting x86-64 and AArch64 across Windows, macOS (Apple Silicon), and Linux with deterministic IEEE-754 floating-point codegen (no implicit FMA contraction).
-- **Sub-50 µs Delta Rollback Engine (`src/rollback/mem.rs`, `state.rs`)**: 1-instruction inline JIT dirty-page write barrier (`rdram_dirty[2048]`) + 64-byte cache-line undo-log snapshots + incremental 64-bit XOR RDRAM hashing + Parallel-RDP resim-skip (`~40 µs` snapshot, `~30–80 µs` restore, `~1.9–2.4 ms/frame` 4P resimulation) with zero OS signal handlers or `mprotect` traps.
+- **Cross-Platform 2-Tier Cranelift CPU & RSP JITs (`src/jit/`)**: Direct-RDRAM fast-mem VR4300 CPU JIT (Tier-0 `fastalloc` first compile + per-frame budgeted Tier-1 `opt_level=speed` promotion + tail-call block chaining) and RSP SU/VU JIT targeting x86-64 and AArch64 across Windows, macOS (Apple Silicon), and Linux with deterministic IEEE-754 floating-point codegen (no implicit FMA contraction).
+- **Sub-40 µs Delta Rollback Engine & Shadow GFX/Audio Isolation (`src/rollback/mem.rs`, `state.rs`, `src/device/rsp_interface.rs`)**: 1-instruction inline JIT dirty-page write barrier (`rdram_dirty[2048]`) + 64-byte cache-line undo-log snapshots + incremental 64-bit XOR RDRAM hashing + shadow-isolated `M_GFXTASK`/`M_AUDTASK` (`ShadowAudioOverlay`) and lean snapshots (`~34 µs` save, `~10–44 µs` restore, `0.65–0.77 ms/f` 4P resimulation) with zero OS signal handlers or `mprotect` traps.
+- **Native GameCube Controller Adapter Support (`src/ui/gc_adapter.rs`)**: Pure-Rust Wii U / Switch WUP-028 (`057e:0337`) driver via `nusb` (Linux `usbfs`, Windows WinUSB, macOS IOKit — zero C `libusb` dependency), up to 1000 Hz polling, held-stick-safe origin calibration, GameCube stick range scaling (`±100` → full `±85` N64 range), springless trigger support, WaveBird-safe Rumble Pak output, and interactive profile binding.
 - **BrawlOnline.net Whole-Machine Rollback (`src/rollback/net.rs`, `bridge.rs`, `harness.rs`)**:
   - Vendored bit-identical `GekkoLib` (2–4P UDP rollback + `'S'` v1 subframe input suggestions + N64 `SuggestionWorseCost` judge + `gekko_frames_ahead()` pacing).
   - Strict `'H'` v2 pre-sync handshake verifying ROM SHA-256, RDRAM size (4 MiB / 8 MiB Expansion Pak), overclock mode, and S0 RAM/core hashes.
@@ -46,14 +47,16 @@ Measured on Linux x86-64 (Parallel-RDP Vulkan, headless live gameplay, non-froze
 ### Rollback Determinism & Latency
 | Test Suite | Result | Snapshot | Restore | Resimulation |
 |---|---|---:|---:|---:|
-| **Local 8-Frame Rollback Stress — Vanilla SSB64 4P** | **90/90 cycles, 0 mismatches** (720 resim frames) | **38.2 µs** | **75.5 µs** | **1.91 ms/f** (~523 FPS) |
-| **Local 8-Frame Rollback Stress — Smash Remix 2.0.1 4P** | **75/75 cycles, 0 mismatches** (600 resim frames) | **42.4 µs** | **81.8 µs** | **2.38 ms/f** (~420 FPS) |
-| **2P WAN-Jitter Loopback — Vanilla SSB64** (`90–120 ms` RTT, `±15 ms` jitter, `1%` loss, `1f` delay) | **0 desyncs, 0 stalls**, `'S'` `help=3–5 hurt=0` | **43.3–43.6 µs** | **30.0–30.7 µs** | **2.36–2.39 ms/f** |
-| **4P WAN-Jitter Loopback — Smash Remix 2.0.1** (`85–100 ms` RTT, `±10 ms` jitter, `1f` delay) | **0 desyncs, 0 stalls**, `'S'` `help=3–9 hurt=0` | **53.2–56.0 µs** | **32.5–39.0 µs** | **3.75–3.98 ms/f** |
+| **Local 8-Frame Rollback Stress — Vanilla SSB64 4P** | **45/45 cycles, 0 mismatches** | **34.8 µs** | **44.1 µs** (2f: **13.0 µs**) | **0.77 ms/f** (~1,299 FPS) |
+| **Local 8-Frame Rollback Stress — Smash Remix 2.0.1 4P** | **45/45 cycles, 0 mismatches** | **33.6 µs** | **38.5 µs** (2f: **10.3 µs**) | **0.65 ms/f** (~1,538 FPS) |
+| **2P WAN-Jitter Loopback — Vanilla SSB64** (`40±15 ms`, `1%` loss, `1f` delay) | **0 desyncs, 0 stalls**, `'S'` `hurt=0` | **29.9–30.4 µs** | **14.2–15.5 µs** | **1.23–1.75 ms/f** (2–4f bursts) |
+| **4P WAN-Jitter Loopback — Smash Remix 2.0.1** (`35±10 ms`, `1f` delay) | **0 desyncs, 0 stalls**, `'S'` `hurt=0` | **37.4–37.9 µs** | **17.0–19.6 µs** | **1.56–1.64 ms/f** (4 concurrent Vulkan peers) |
+
+*For reference on the same Linux x86-64 machine (4P Vanilla SSB64), RMG-K's Stress Debug Replay measured `0.99 ms/f` resimulation with GLideN64 (HLE) and `3.92 ms/f` with Parallel-RDP (LLE), with `465 µs` save / `662 µs` restore (note: RMG-K on Linux lacks Win32 `MEM_WRITE_WATCH` and copies full RDRAM; Windows snapshot overhead is lower). On games that read GPU framebuffer pixels or mixed audio back on the CPU, shadow GFX/Audio skip can be disabled via `GREEDENT64_NO_GFX_RSP_SKIP=1` (`2.40 ms/f` on 4P SSB64).*
 
 ### Accuracy Verification
 - **89/89** Dillonb + PeterLemon N64 CPU, CP0, CP1/FPU, and RSP accuracy test ROMs clean.
-- **36.1M** lockstep-verified Smash Remix CPU superblocks and **12.87M** RSP bursts with **0** architectural mismatches against the reference interpreter.
+- **48M+** lockstep-verified SSB64 / Smash Remix CPU blocks (Tier-0 & Tier-1) and **12.87M** RSP bursts with **0** architectural mismatches against the reference interpreter.
 
 ---
 
@@ -83,6 +86,7 @@ greedent64 \
 All `GREEDENT64_*` toggles also accept legacy `GOPHER64_*` names:
 - `GREEDENT64_NO_JIT=1`, `GREEDENT64_NO_CPU_JIT=1`, `GREEDENT64_NO_RSP_JIT=1` — fall back to upstream cycle-exact interpreter.
 - `GREEDENT64_VERIFY_CPU_JIT=1`, `GREEDENT64_VERIFY_RSP_JIT=1` — lockstep differential verification against the interpreter.
+- `GREEDENT64_NO_GFX_RSP_SKIP=1` — disable rollback shadow GFX/Audio isolation (for games with CPU framebuffer/audio readback).
 - `GREEDENT64_ROLLBACK_TEST=<depth>` — run continuous local `RunA`/`RunB` determinism & timing stress test.
 - `GREEDENT64_NET_SIM_LATENCY_MS`, `GREEDENT64_NET_SIM_JITTER_MS`, `GREEDENT64_NET_SIM_LOSS_PCT` — built-in WAN impairment simulator.
 
@@ -97,7 +101,7 @@ All `GREEDENT64_*` toggles also accept legacy `GOPHER64_*` names:
    cargo build --release
    ./target/release/greedent64 /path/to/rom.z64
    ```
-   *(On Linux distributions where `cc` defaults to GCC/GNU `ld`, pass `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang RUSTFLAGS="-C link-arg=-fuse-ld=lld"` so Rust links Parallel-RDP's Clang thin-LTO archive cleanly.)*
+   *(On Linux x86-64, `.cargo/config.toml` defaults to `clang` + `lld` automatically so Rust links Parallel-RDP's Clang thin-LTO archive cleanly.)*
 
 ### Portable Mode
 Create a `portable.txt` file next to the `greedent64` executable to store config, saves, and cache in `portable_data/`.
