@@ -28,13 +28,17 @@ pub(super) fn emit_cop1_op(
     match fmt {
         0 => {
             if ft != 0 {
-                let w = fb.ins().load(types::I32, trusted, h.dev_ptr, h.fgr_word_offset(fs));
+                let w = fb
+                    .ins()
+                    .load(types::I32, trusted, h.dev_ptr, h.fgr_word_offset(fs));
                 regs.write(ft, fb.ins().sextend(types::I64, w));
             }
         }
         1 => {
             if ft != 0 {
-                let d = fb.ins().load(types::I64, trusted, h.dev_ptr, h.fgr_fs_offset(fs));
+                let d = fb
+                    .ins()
+                    .load(types::I64, trusted, h.dev_ptr, h.fgr_fs_offset(fs));
                 regs.write(ft, d);
             }
         }
@@ -50,15 +54,18 @@ pub(super) fn emit_cop1_op(
         16 => {
             // Single-precision F32 (matches fpu_instructions.rs: fs uses fs_index, ft/fd use raw index, fd clears upper 32 bits)
             let load_fs = |fb: &mut FunctionBuilder| {
-                fb.ins().load(types::F32, trusted, h.dev_ptr, h.fgr_fs_offset(fs))
+                fb.ins()
+                    .load(types::F32, trusted, h.dev_ptr, h.fgr_fs_offset(fs))
             };
             let load_ft = |fb: &mut FunctionBuilder| {
-                fb.ins().load(types::F32, trusted, h.dev_ptr, h.fgr_raw_offset(ft))
+                fb.ins()
+                    .load(types::F32, trusted, h.dev_ptr, h.fgr_raw_offset(ft))
             };
             let store_s = |fb: &mut FunctionBuilder, val: Value| {
                 let bits32 = fb.ins().bitcast(types::I32, MemFlagsData::new(), val);
                 let bits64 = fb.ins().uextend(types::I64, bits32);
-                fb.ins().store(trusted, bits64, h.dev_ptr, h.fgr_raw_offset(fd));
+                fb.ins()
+                    .store(trusted, bits64, h.dev_ptr, h.fgr_raw_offset(fd));
             };
             match funct {
                 0 => {
@@ -122,7 +129,8 @@ pub(super) fn emit_cop1_op(
                         let i32v = fb.ins().ireduce(types::I32, i64v);
                         fb.ins().uextend(types::I64, i32v)
                     };
-                    fb.ins().store(trusted, out, h.dev_ptr, h.fgr_raw_offset(fd));
+                    fb.ins()
+                        .store(trusted, out, h.dev_ptr, h.fgr_raw_offset(fd));
                 }
                 33 => {
                     let a = load_fs(fb);
@@ -134,19 +142,32 @@ pub(super) fn emit_cop1_op(
                     let b = load_ft(fb);
                     emit_fpu_c_cond(fb, h, a, b, op & 7);
                 }
-                _ => emit_exec_helper(fb, h, regs, pending_cycles, pc, op, ds_tag, ds_target, after_pc),
+                _ => emit_exec_helper(
+                    fb,
+                    h,
+                    regs,
+                    pending_cycles,
+                    pc,
+                    op,
+                    ds_tag,
+                    ds_target,
+                    after_pc,
+                ),
             }
         }
         17 => {
             // Double-precision F64 (matches fpu_instructions.rs: fs uses fs_index, ft/fd use raw index)
             let load_fs = |fb: &mut FunctionBuilder| {
-                fb.ins().load(types::F64, trusted, h.dev_ptr, h.fgr_fs_offset(fs))
+                fb.ins()
+                    .load(types::F64, trusted, h.dev_ptr, h.fgr_fs_offset(fs))
             };
             let load_ft = |fb: &mut FunctionBuilder| {
-                fb.ins().load(types::F64, trusted, h.dev_ptr, h.fgr_raw_offset(ft))
+                fb.ins()
+                    .load(types::F64, trusted, h.dev_ptr, h.fgr_raw_offset(ft))
             };
             let store_d = |fb: &mut FunctionBuilder, val: Value| {
-                fb.ins().store(trusted, val, h.dev_ptr, h.fgr_raw_offset(fd));
+                fb.ins()
+                    .store(trusted, val, h.dev_ptr, h.fgr_raw_offset(fd));
             };
             match funct {
                 0 => {
@@ -207,54 +228,106 @@ pub(super) fn emit_cop1_op(
                         let i32v = fb.ins().ireduce(types::I32, i64v);
                         fb.ins().uextend(types::I64, i32v)
                     };
-                    fb.ins().store(trusted, out, h.dev_ptr, h.fgr_raw_offset(fd));
+                    fb.ins()
+                        .store(trusted, out, h.dev_ptr, h.fgr_raw_offset(fd));
                 }
                 32 => {
                     let a = load_fs(fb);
                     let r = fb.ins().fdemote(types::F32, a);
                     let bits32 = fb.ins().bitcast(types::I32, MemFlagsData::new(), r);
                     let bits64 = fb.ins().uextend(types::I64, bits32);
-                    fb.ins().store(trusted, bits64, h.dev_ptr, h.fgr_raw_offset(fd));
+                    fb.ins()
+                        .store(trusted, bits64, h.dev_ptr, h.fgr_raw_offset(fd));
                 }
                 48..=63 => {
                     let a = load_fs(fb);
                     let b = load_ft(fb);
                     emit_fpu_c_cond(fb, h, a, b, op & 7);
                 }
-                _ => emit_exec_helper(fb, h, regs, pending_cycles, pc, op, ds_tag, ds_target, after_pc),
+                _ => emit_exec_helper(
+                    fb,
+                    h,
+                    regs,
+                    pending_cycles,
+                    pc,
+                    op,
+                    ds_tag,
+                    ds_target,
+                    after_pc,
+                ),
             }
         }
         20 => match funct {
             32 => {
-                let a = fb.ins().load(types::I32, trusted, h.dev_ptr, h.fgr_fs_offset(fs));
+                let a = fb
+                    .ins()
+                    .load(types::I32, trusted, h.dev_ptr, h.fgr_fs_offset(fs));
                 let r = fb.ins().fcvt_from_sint(types::F32, a);
                 let bits32 = fb.ins().bitcast(types::I32, MemFlagsData::new(), r);
                 let bits64 = fb.ins().uextend(types::I64, bits32);
-                fb.ins().store(trusted, bits64, h.dev_ptr, h.fgr_raw_offset(fd));
+                fb.ins()
+                    .store(trusted, bits64, h.dev_ptr, h.fgr_raw_offset(fd));
             }
             33 => {
-                let a = fb.ins().load(types::I32, trusted, h.dev_ptr, h.fgr_fs_offset(fs));
+                let a = fb
+                    .ins()
+                    .load(types::I32, trusted, h.dev_ptr, h.fgr_fs_offset(fs));
                 let r = fb.ins().fcvt_from_sint(types::F64, a);
                 fb.ins().store(trusted, r, h.dev_ptr, h.fgr_raw_offset(fd));
             }
-            _ => emit_exec_helper(fb, h, regs, pending_cycles, pc, op, ds_tag, ds_target, after_pc),
+            _ => emit_exec_helper(
+                fb,
+                h,
+                regs,
+                pending_cycles,
+                pc,
+                op,
+                ds_tag,
+                ds_target,
+                after_pc,
+            ),
         },
         21 => match funct {
             32 => {
-                let a = fb.ins().load(types::I64, trusted, h.dev_ptr, h.fgr_fs_offset(fs));
+                let a = fb
+                    .ins()
+                    .load(types::I64, trusted, h.dev_ptr, h.fgr_fs_offset(fs));
                 let r = fb.ins().fcvt_from_sint(types::F32, a);
                 let bits32 = fb.ins().bitcast(types::I32, MemFlagsData::new(), r);
                 let bits64 = fb.ins().uextend(types::I64, bits32);
-                fb.ins().store(trusted, bits64, h.dev_ptr, h.fgr_raw_offset(fd));
+                fb.ins()
+                    .store(trusted, bits64, h.dev_ptr, h.fgr_raw_offset(fd));
             }
             33 => {
-                let a = fb.ins().load(types::I64, trusted, h.dev_ptr, h.fgr_fs_offset(fs));
+                let a = fb
+                    .ins()
+                    .load(types::I64, trusted, h.dev_ptr, h.fgr_fs_offset(fs));
                 let r = fb.ins().fcvt_from_sint(types::F64, a);
                 fb.ins().store(trusted, r, h.dev_ptr, h.fgr_raw_offset(fd));
             }
-            _ => emit_exec_helper(fb, h, regs, pending_cycles, pc, op, ds_tag, ds_target, after_pc),
+            _ => emit_exec_helper(
+                fb,
+                h,
+                regs,
+                pending_cycles,
+                pc,
+                op,
+                ds_tag,
+                ds_target,
+                after_pc,
+            ),
         },
-        _ => emit_exec_helper(fb, h, regs, pending_cycles, pc, op, ds_tag, ds_target, after_pc),
+        _ => emit_exec_helper(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
     }
 }
 
@@ -286,4 +359,3 @@ fn emit_fpu_c_cond(fb: &mut FunctionBuilder, h: &CpuHelpers, a: Value, b: Value,
     };
     fb.ins().store(trusted, new_fcr, h.dev_ptr, h.off_fcr31);
 }
-

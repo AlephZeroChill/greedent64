@@ -122,8 +122,7 @@ pub fn play_audio(device: &mut device::Device, dram_addr: usize, length: u64) {
         return;
     }
 
-    if netplay::replaying_audio(device.netplay.as_ref())
-        || crate::rollback::suppress_audio(device)
+    if netplay::replaying_audio(device.netplay.as_ref()) || crate::rollback::suppress_audio(device)
     {
         return;
     }

@@ -45,7 +45,9 @@ impl GprCache {
             return v;
         }
         let trusted = MemFlagsData::new().with_notrap();
-        let v = fb.ins().load(types::I64, trusted, h.dev_ptr, h.off_gpr + (r as i32) * 8);
+        let v = fb
+            .ins()
+            .load(types::I64, trusted, h.dev_ptr, h.off_gpr + (r as i32) * 8);
         self.vals[r] = Some(v);
         v
     }
@@ -66,7 +68,8 @@ impl GprCache {
             let r = m.trailing_zeros() as usize;
             m &= m - 1;
             if let Some(v) = self.vals[r] {
-                fb.ins().store(trusted, v, h.dev_ptr, h.off_gpr + (r as i32) * 8);
+                fb.ins()
+                    .store(trusted, v, h.dev_ptr, h.off_gpr + (r as i32) * 8);
             }
         }
     }
@@ -77,7 +80,6 @@ impl GprCache {
         self.reset();
     }
 }
-
 
 // ============================================================================
 // IR emission helpers
@@ -137,8 +139,10 @@ impl CpuHelpers {
         let trusted = MemFlagsData::new().with_notrap();
         let c = fb.use_var(self.v_cycles);
         let r = fb.ins().iconst(types::I8, reason as i64);
-        fb.ins().store(trusted, c, self.ctx_ptr, self.off_ctx_cycles);
-        fb.ins().store(trusted, pc_val, self.ctx_ptr, self.off_ctx_pc);
+        fb.ins()
+            .store(trusted, c, self.ctx_ptr, self.off_ctx_cycles);
+        fb.ins()
+            .store(trusted, pc_val, self.ctx_ptr, self.off_ctx_pc);
         fb.ins().store(trusted, r, self.ctx_ptr, self.off_ctx_exit);
         fb.ins().return_(&[]);
     }
@@ -181,7 +185,9 @@ impl CpuHelpers {
         let cur_c = fb.use_var(self.v_cycles);
         let cur_ne = fb.use_var(self.v_next_event);
         let c_ok = fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, cur_c, cur_ne);
-        let dirty = fb.ins().load(types::I8, trusted, self.dev_ptr, self.off_jit_dirty);
+        let dirty = fb
+            .ins()
+            .load(types::I8, trusted, self.dev_ptr, self.off_jit_dirty);
         let d_ok = fb.ins().icmp_imm_s(IntCC::Equal, dirty, 0);
         let can_chain = fb.ins().band(c_ok, d_ok);
 
@@ -199,7 +205,14 @@ impl CpuHelpers {
         fb.ins().return_call_indirect(
             self.tail_sig,
             slot_fn,
-            &[self.dev_ptr, self.ctx_ptr, self.rdram_ptr, cur_c, cur_ne, self.l1_ptr],
+            &[
+                self.dev_ptr,
+                self.ctx_ptr,
+                self.rdram_ptr,
+                cur_c,
+                cur_ne,
+                self.l1_ptr,
+            ],
         );
 
         fb.switch_to_block(miss_blk);
@@ -216,7 +229,9 @@ impl CpuHelpers {
         let cur_c = fb.use_var(self.v_cycles);
         let cur_ne = fb.use_var(self.v_next_event);
         let c_ok = fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, cur_c, cur_ne);
-        let dirty = fb.ins().load(types::I8, trusted, self.dev_ptr, self.off_jit_dirty);
+        let dirty = fb
+            .ins()
+            .load(types::I8, trusted, self.dev_ptr, self.off_jit_dirty);
         let d_ok = fb.ins().icmp_imm_s(IntCC::Equal, dirty, 0);
         let can_chain = fb.ins().band(c_ok, d_ok);
 
@@ -237,7 +252,14 @@ impl CpuHelpers {
         fb.ins().return_call_indirect(
             self.tail_sig,
             slot_fn,
-            &[self.dev_ptr, self.ctx_ptr, self.rdram_ptr, cur_c, cur_ne, self.l1_ptr],
+            &[
+                self.dev_ptr,
+                self.ctx_ptr,
+                self.rdram_ptr,
+                cur_c,
+                cur_ne,
+                self.l1_ptr,
+            ],
         );
 
         fb.switch_to_block(miss_blk);
@@ -328,7 +350,10 @@ pub(super) fn emit_cpu_branch_eval(
         6 | 22 => {
             let target = branch_target_u64(pc, op).unwrap();
             let a = regs.read(fb, h, rs);
-            CpuBranch::Cond(fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, a, 0), target)
+            CpuBranch::Cond(
+                fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, a, 0),
+                target,
+            )
         }
         7 | 23 => {
             let target = branch_target_u64(pc, op).unwrap();
@@ -339,7 +364,9 @@ pub(super) fn emit_cpu_branch_eval(
             let trusted = MemFlagsData::new().with_notrap();
             let target = branch_target_u64(pc, op).unwrap();
             let fcr31 = fb.ins().load(types::I32, trusted, h.dev_ptr, h.off_fcr31);
-            let bit = fb.ins().band_imm_s(fcr31, device::cop1::FCR31_CMP_BIT as i64);
+            let bit = fb
+                .ins()
+                .band_imm_s(fcr31, device::cop1::FCR31_CMP_BIT as i64);
             let cond = if (rt & 1) != 0 {
                 fb.ins().icmp_imm_s(IntCC::NotEqual, bit, 0)
             } else {
@@ -510,8 +537,12 @@ fn emit_fast_load(
         &[h.dev_ptr, h.ctx_ptr, op_v, meta_v, pc_v, ds_target, after_v],
     );
     let exited = fb.inst_results(call)[0];
-    let new_c = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_cycles);
-    let new_ne = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_next_event);
+    let new_c = fb
+        .ins()
+        .load(types::I64, trusted, h.ctx_ptr, h.off_ctx_cycles);
+    let new_ne = fb
+        .ins()
+        .load(types::I64, trusted, h.ctx_ptr, h.off_ctx_next_event);
     let adj_c = if *pending_cycles != 0 {
         fb.ins().iadd_imm_s(new_c, -(*pending_cycles as i64))
     } else {
@@ -521,8 +552,11 @@ fn emit_fast_load(
     fb.def_var(h.v_next_event, new_ne);
 
     if returns_gpr {
-        let slow_val = fb.ins().load(types::I64, trusted, h.dev_ptr, h.off_gpr + (rt as i32) * 8);
-        fb.ins().brif(exited, h.ret_blk, &[], merge_blk, &[slow_val.into()]);
+        let slow_val = fb
+            .ins()
+            .load(types::I64, trusted, h.dev_ptr, h.off_gpr + (rt as i32) * 8);
+        fb.ins()
+            .brif(exited, h.ret_blk, &[], merge_blk, &[slow_val.into()]);
     } else {
         fb.ins().brif(exited, h.ret_blk, &[], merge_blk, &[]);
     }
@@ -576,7 +610,9 @@ fn emit_fast_store(
     let phys = fb.ins().band_imm_s(virt, h.rdram_mask as i64);
     let page_idx = fb.ins().ushr_imm_s(phys, 12);
     let flag_ptr = fb.ins().iadd(h.dev_ptr, page_idx);
-    let is_code = fb.ins().load(types::I8, trusted, flag_ptr, h.off_code_flags);
+    let is_code = fb
+        .ins()
+        .load(types::I8, trusted, flag_ptr, h.off_code_flags);
     let not_code = fb.ins().icmp_imm_s(IntCC::Equal, is_code, 0);
     let is_fast = fb.ins().band(is_kseg0, not_code);
     let gpr_val = if matches!(kind, MEM_SW | MEM_SB | MEM_SH | MEM_SD) {
@@ -593,7 +629,8 @@ fn emit_fast_store(
     // --- Fast direct RDRAM store (1-3 native instructions + 1-byte dirty-page mark!) ---
     fb.switch_to_block(fast_blk);
     let dirty_one = fb.ins().iconst(types::I8, 1);
-    fb.ins().store(trusted, dirty_one, flag_ptr, h.off_rdram_dirty);
+    fb.ins()
+        .store(trusted, dirty_one, flag_ptr, h.off_rdram_dirty);
     match kind {
         MEM_SW => {
             let v64 = gpr_val.unwrap();
@@ -602,7 +639,9 @@ fn emit_fast_store(
             fb.ins().store(trusted, v32, addr, 0);
         }
         MEM_SWC1 => {
-            let v32 = fb.ins().load(types::I32, trusted, h.dev_ptr, h.fgr_word_offset(rt));
+            let v32 = fb
+                .ins()
+                .load(types::I32, trusted, h.dev_ptr, h.fgr_word_offset(rt));
             let addr = fb.ins().iadd(h.rdram_ptr, phys);
             fb.ins().store(trusted, v32, addr, 0);
         }
@@ -630,7 +669,8 @@ fn emit_fast_store(
         }
         MEM_SD | MEM_SDC1 => {
             let v64 = if kind == MEM_SDC1 {
-                fb.ins().load(types::I64, trusted, h.dev_ptr, h.fgr_fs_offset(rt))
+                fb.ins()
+                    .load(types::I64, trusted, h.dev_ptr, h.fgr_fs_offset(rt))
             } else {
                 gpr_val.unwrap()
             };
@@ -666,8 +706,12 @@ fn emit_fast_store(
         &[h.dev_ptr, h.ctx_ptr, op_v, meta_v, pc_v, ds_target, after_v],
     );
     let exited = fb.inst_results(call)[0];
-    let new_c = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_cycles);
-    let new_ne = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_next_event);
+    let new_c = fb
+        .ins()
+        .load(types::I64, trusted, h.ctx_ptr, h.off_ctx_cycles);
+    let new_ne = fb
+        .ins()
+        .load(types::I64, trusted, h.ctx_ptr, h.off_ctx_next_event);
     let adj_c = if *pending_cycles != 0 {
         fb.ins().iadd_imm_s(new_c, -(*pending_cycles as i64))
     } else {
@@ -705,12 +749,17 @@ pub(super) fn emit_exec_helper(
     let op_v = fb.ins().iconst(types::I32, op as i64);
     let pc_v = fb.ins().iconst(types::I64, pc as i64);
     let ds_v = fb.ins().iconst(types::I8, ds_tag as i64);
-    let call = fb
-        .ins()
-        .call(h.h_exec_op, &[h.dev_ptr, h.ctx_ptr, op_v, pc_v, ds_v, ds_target]);
+    let call = fb.ins().call(
+        h.h_exec_op,
+        &[h.dev_ptr, h.ctx_ptr, op_v, pc_v, ds_v, ds_target],
+    );
     let status = fb.inst_results(call)[0];
-    let new_c = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_cycles);
-    let new_ne = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_next_event);
+    let new_c = fb
+        .ins()
+        .load(types::I64, trusted, h.ctx_ptr, h.off_ctx_cycles);
+    let new_ne = fb
+        .ins()
+        .load(types::I64, trusted, h.ctx_ptr, h.off_ctx_next_event);
     fb.def_var(h.v_cycles, new_c);
     fb.def_var(h.v_next_event, new_ne);
 
@@ -735,7 +784,8 @@ pub(super) fn emit_exec_helper(
         Some(npc) => fb.ins().iconst(types::I64, npc as i64),
         None => ds_target,
     };
-    fb.ins().store(trusted, final_c, h.ctx_ptr, h.off_ctx_cycles);
+    fb.ins()
+        .store(trusted, final_c, h.ctx_ptr, h.off_ctx_cycles);
     fb.ins().store(trusted, next_pc_v, h.ctx_ptr, h.off_ctx_pc);
     fb.ins().store(trusted, reason, h.ctx_ptr, h.off_ctx_exit);
     fb.ins().return_(&[]);
@@ -774,7 +824,11 @@ pub(super) fn emit_cpu_op(
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
                         let v32 = fb.ins().ireduce(types::I32, v);
-                        let s = if sa == 0 { v32 } else { fb.ins().ishl_imm_s(v32, sa) };
+                        let s = if sa == 0 {
+                            v32
+                        } else {
+                            fb.ins().ishl_imm_s(v32, sa)
+                        };
                         let res = fb.ins().sextend(types::I64, s);
                         regs.write(rd, res);
                     }
@@ -783,7 +837,11 @@ pub(super) fn emit_cpu_op(
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
                         let v32 = fb.ins().ireduce(types::I32, v);
-                        let s = if sa == 0 { v32 } else { fb.ins().ushr_imm_s(v32, sa) };
+                        let s = if sa == 0 {
+                            v32
+                        } else {
+                            fb.ins().ushr_imm_s(v32, sa)
+                        };
                         let res = fb.ins().sextend(types::I64, s);
                         regs.write(rd, res);
                     }
@@ -791,7 +849,11 @@ pub(super) fn emit_cpu_op(
                 3 => {
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
-                        let s64 = if sa == 0 { v } else { fb.ins().sshr_imm_s(v, sa) };
+                        let s64 = if sa == 0 {
+                            v
+                        } else {
+                            fb.ins().sshr_imm_s(v, sa)
+                        };
                         let s32 = fb.ins().ireduce(types::I32, s64);
                         let res = fb.ins().sextend(types::I64, s32);
                         regs.write(rd, res);
@@ -1015,19 +1077,40 @@ pub(super) fn emit_cpu_op(
                 56 => {
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
-                        regs.write(rd, if sa == 0 { v } else { fb.ins().ishl_imm_s(v, sa) });
+                        regs.write(
+                            rd,
+                            if sa == 0 {
+                                v
+                            } else {
+                                fb.ins().ishl_imm_s(v, sa)
+                            },
+                        );
                     }
                 }
                 58 => {
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
-                        regs.write(rd, if sa == 0 { v } else { fb.ins().ushr_imm_s(v, sa) });
+                        regs.write(
+                            rd,
+                            if sa == 0 {
+                                v
+                            } else {
+                                fb.ins().ushr_imm_s(v, sa)
+                            },
+                        );
                     }
                 }
                 59 => {
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
-                        regs.write(rd, if sa == 0 { v } else { fb.ins().sshr_imm_s(v, sa) });
+                        regs.write(
+                            rd,
+                            if sa == 0 {
+                                v
+                            } else {
+                                fb.ins().sshr_imm_s(v, sa)
+                            },
+                        );
                     }
                 }
                 60 => {
@@ -1048,7 +1131,17 @@ pub(super) fn emit_cpu_op(
                         regs.write(rd, fb.ins().sshr_imm_s(v, sa + 32));
                     }
                 }
-                _ => emit_exec_helper(fb, h, regs, pending_cycles, pc, op, ds_tag, ds_target, after_pc),
+                _ => emit_exec_helper(
+                    fb,
+                    h,
+                    regs,
+                    pending_cycles,
+                    pc,
+                    op,
+                    ds_tag,
+                    ds_target,
+                    after_pc,
+                ),
             }
         }
         9 => {
@@ -1066,14 +1159,18 @@ pub(super) fn emit_cpu_op(
         10 => {
             if rt != 0 {
                 let a = regs.read(fb, h, rs);
-                let c = fb.ins().icmp_imm_s(IntCC::SignedLessThan, a, imm_i16 as i64);
+                let c = fb
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedLessThan, a, imm_i16 as i64);
                 regs.write(rt, fb.ins().uextend(types::I64, c));
             }
         }
         11 => {
             if rt != 0 {
                 let a = regs.read(fb, h, rs);
-                let c = fb.ins().icmp_imm_s(IntCC::UnsignedLessThan, a, imm_i16 as i64);
+                let c = fb
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThan, a, imm_i16 as i64);
                 regs.write(rt, fb.ins().uextend(types::I64, c));
             }
         }
@@ -1107,21 +1204,186 @@ pub(super) fn emit_cpu_op(
                 regs.write(rt, fb.ins().iadd_imm_s(a, imm_i16 as i64));
             }
         }
-        32 => emit_fast_load(fb, h, regs, pending_cycles, pc, op, MEM_LB, ds_tag, ds_target, after_pc),
-        33 => emit_fast_load(fb, h, regs, pending_cycles, pc, op, MEM_LH, ds_tag, ds_target, after_pc),
-        35 => emit_fast_load(fb, h, regs, pending_cycles, pc, op, MEM_LW, ds_tag, ds_target, after_pc),
-        36 => emit_fast_load(fb, h, regs, pending_cycles, pc, op, MEM_LBU, ds_tag, ds_target, after_pc),
-        37 => emit_fast_load(fb, h, regs, pending_cycles, pc, op, MEM_LHU, ds_tag, ds_target, after_pc),
-        39 => emit_fast_load(fb, h, regs, pending_cycles, pc, op, MEM_LWU, ds_tag, ds_target, after_pc),
-        55 => emit_fast_load(fb, h, regs, pending_cycles, pc, op, MEM_LD, ds_tag, ds_target, after_pc),
-        40 => emit_fast_store(fb, h, regs, pending_cycles, pc, op, MEM_SB, ds_tag, ds_target, after_pc),
-        41 => emit_fast_store(fb, h, regs, pending_cycles, pc, op, MEM_SH, ds_tag, ds_target, after_pc),
-        43 => emit_fast_store(fb, h, regs, pending_cycles, pc, op, MEM_SW, ds_tag, ds_target, after_pc),
-        63 => emit_fast_store(fb, h, regs, pending_cycles, pc, op, MEM_SD, ds_tag, ds_target, after_pc),
-        49 => emit_fast_load(fb, h, regs, pending_cycles, pc, op, MEM_LWC1, ds_tag, ds_target, after_pc),
-        53 => emit_fast_load(fb, h, regs, pending_cycles, pc, op, MEM_LDC1, ds_tag, ds_target, after_pc),
-        57 => emit_fast_store(fb, h, regs, pending_cycles, pc, op, MEM_SWC1, ds_tag, ds_target, after_pc),
-        61 => emit_fast_store(fb, h, regs, pending_cycles, pc, op, MEM_SDC1, ds_tag, ds_target, after_pc),
+        32 => emit_fast_load(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_LB,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        33 => emit_fast_load(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_LH,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        35 => emit_fast_load(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_LW,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        36 => emit_fast_load(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_LBU,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        37 => emit_fast_load(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_LHU,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        39 => emit_fast_load(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_LWU,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        55 => emit_fast_load(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_LD,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        40 => emit_fast_store(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_SB,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        41 => emit_fast_store(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_SH,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        43 => emit_fast_store(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_SW,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        63 => emit_fast_store(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_SD,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        49 => emit_fast_load(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_LWC1,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        53 => emit_fast_load(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_LDC1,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        57 => emit_fast_store(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_SWC1,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
+        61 => emit_fast_store(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            MEM_SDC1,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
         16 => match rs {
             0 => {
                 if rt != 0 {
@@ -1140,15 +1402,29 @@ pub(super) fn emit_cpu_op(
                         );
                         regs.write(rt, fb.ins().sextend(types::I64, v32));
                     } else {
-                        emit_exec_helper(fb, h, regs, pending_cycles, pc, op, ds_tag, ds_target, after_pc);
+                        emit_exec_helper(
+                            fb,
+                            h,
+                            regs,
+                            pending_cycles,
+                            pc,
+                            op,
+                            ds_tag,
+                            ds_target,
+                            after_pc,
+                        );
                     }
                 }
             }
             4 => {
                 if rd == device::cop0::COP0_STATUS_REG {
                     let val = regs.read(fb, h, rt);
-                    let old_status = fb.ins().load(types::I64, trusted, h.dev_ptr, h.off_cop0_status);
-                    let kept = fb.ins().band_imm_s(old_status, !(COP0_STATUS_WRITE_MASK as i64));
+                    let old_status =
+                        fb.ins()
+                            .load(types::I64, trusted, h.dev_ptr, h.off_cop0_status);
+                    let kept = fb
+                        .ins()
+                        .band_imm_s(old_status, !(COP0_STATUS_WRITE_MASK as i64));
                     let masked = fb.ins().band_imm_s(val, COP0_STATUS_WRITE_MASK as i64);
                     let new_status = fb.ins().bor(kept, masked);
 
@@ -1165,18 +1441,24 @@ pub(super) fn emit_cpu_op(
                             | device::cop0::COP0_STATUS_EXL
                             | device::cop0::COP0_STATUS_ERL) as i64,
                     );
-                    let ie_blocked = fb
-                        .ins()
-                        .icmp_imm_s(IntCC::NotEqual, ie_bits, device::cop0::COP0_STATUS_IE as i64);
+                    let ie_blocked = fb.ins().icmp_imm_s(
+                        IntCC::NotEqual,
+                        ie_bits,
+                        device::cop0::COP0_STATUS_IE as i64,
+                    );
 
                     let mi_intr = fb.ins().load(types::I32, trusted, h.dev_ptr, h.off_mi_intr);
                     let mi_mask = fb.ins().load(types::I32, trusted, h.dev_ptr, h.off_mi_mask);
                     let mi_and = fb.ins().band(mi_intr, mi_mask);
                     let no_mi = fb.ins().icmp_imm_s(IntCC::Equal, mi_and, 0);
 
-                    let cause = fb.ins().load(types::I64, trusted, h.dev_ptr, h.off_cop0_cause);
+                    let cause = fb
+                        .ins()
+                        .load(types::I64, trusted, h.dev_ptr, h.off_cop0_cause);
                     let ip_and = fb.ins().band(new_status, cause);
-                    let ip_masked = fb.ins().band_imm_s(ip_and, device::cop0::COP0_CAUSE_IP_MASK as i64);
+                    let ip_masked = fb
+                        .ins()
+                        .band_imm_s(ip_and, device::cop0::COP0_CAUSE_IP_MASK as i64);
                     let no_ip = fb.ins().icmp_imm_s(IntCC::Equal, ip_masked, 0);
 
                     let no_pending = fb.ins().band(no_mi, no_ip);
@@ -1191,7 +1473,8 @@ pub(super) fn emit_cpu_op(
 
                     fb.switch_to_block(fast_blk);
                     fb.ins().store(trusted, val, h.dev_ptr, h.off_cop0_latch);
-                    fb.ins().store(trusted, new_status, h.dev_ptr, h.off_cop0_status);
+                    fb.ins()
+                        .store(trusted, new_status, h.dev_ptr, h.off_cop0_status);
                     fb.ins().jump(merge_blk, &[]);
 
                     fb.switch_to_block(slow_blk);
@@ -1200,25 +1483,61 @@ pub(super) fn emit_cpu_op(
                     fb.ins().store(trusted, sc, h.ctx_ptr, h.off_ctx_cycles);
                     let op_v = fb.ins().iconst(types::I32, op as i64);
                     let pc_v = fb.ins().iconst(types::I64, pc as i64);
-                    let after_v = fb.ins().iconst(types::I64, after_pc.unwrap_or(pc + 4) as i64);
+                    let after_v = fb
+                        .ins()
+                        .iconst(types::I64, after_pc.unwrap_or(pc + 4) as i64);
                     let call = fb
                         .ins()
                         .call(h.h_mtc0, &[h.dev_ptr, h.ctx_ptr, op_v, pc_v, after_v]);
                     let exited = fb.inst_results(call)[0];
-                    let new_c = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_cycles);
-                    let new_ne = fb.ins().load(types::I64, trusted, h.ctx_ptr, h.off_ctx_next_event);
+                    let new_c = fb
+                        .ins()
+                        .load(types::I64, trusted, h.ctx_ptr, h.off_ctx_cycles);
+                    let new_ne =
+                        fb.ins()
+                            .load(types::I64, trusted, h.ctx_ptr, h.off_ctx_next_event);
                     fb.def_var(h.v_cycles, new_c);
                     fb.def_var(h.v_next_event, new_ne);
                     fb.ins().brif(exited, h.ret_blk, &[], merge_blk, &[]);
 
                     fb.switch_to_block(merge_blk);
                 } else {
-                    emit_exec_helper(fb, h, regs, pending_cycles, pc, op, ds_tag, ds_target, after_pc);
+                    emit_exec_helper(
+                        fb,
+                        h,
+                        regs,
+                        pending_cycles,
+                        pc,
+                        op,
+                        ds_tag,
+                        ds_target,
+                        after_pc,
+                    );
                 }
             }
-            _ => emit_exec_helper(fb, h, regs, pending_cycles, pc, op, ds_tag, ds_target, after_pc),
+            _ => emit_exec_helper(
+                fb,
+                h,
+                regs,
+                pending_cycles,
+                pc,
+                op,
+                ds_tag,
+                ds_target,
+                after_pc,
+            ),
         },
-        17 => emit_cop1_op(fb, h, regs, pending_cycles, pc, op, ds_tag, ds_target, after_pc),
+        17 => emit_cop1_op(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
         47 => {
             // DCache writeback/invalidate ops (0x01, 0x11, 0x15, 0x19) are guaranteed no-ops
             // in direct-RDRAM mode on KSEG0/KSEG1 (which never TLB-fault).
@@ -1248,6 +1567,16 @@ pub(super) fn emit_cpu_op(
             h.emit_return_imm(fb, pc, EXIT_INTERP_STEP);
             fb.switch_to_block(ok_blk);
         }
-        _ => emit_exec_helper(fb, h, regs, pending_cycles, pc, op, ds_tag, ds_target, after_pc),
+        _ => emit_exec_helper(
+            fb,
+            h,
+            regs,
+            pending_cycles,
+            pc,
+            op,
+            ds_tag,
+            ds_target,
+            after_pc,
+        ),
     }
 }

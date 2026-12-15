@@ -1,8 +1,10 @@
 use crate::device;
 use crate::device::rsp_cpu::InstructionType;
-use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, ConstantData, InstBuilder, MemFlagsData, Type, Value, types};
 use cranelift_codegen::Context;
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{
+    AbiParam, ConstantData, InstBuilder, MemFlagsData, Type, Value, types,
+};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
@@ -95,11 +97,7 @@ extern "C" fn rsp_helper_call_su(device: *mut device::Device, func_ptr: usize, o
     device.rsp.cpu.gpr[0] = 0;
 }
 
-extern "C" fn rsp_helper_mfc0(
-    device: *mut device::Device,
-    ctx: *mut RspJitCtx,
-    opcode: u32,
-) -> u8 {
+extern "C" fn rsp_helper_mfc0(device: *mut device::Device, ctx: *mut RspJitCtx, opcode: u32) -> u8 {
     let device = unsafe { &mut *device };
     let ctx = unsafe { &mut *ctx };
     device.rsp.cpu.gpr[0] = 0;
@@ -116,11 +114,7 @@ extern "C" fn rsp_helper_mfc0(
     device.rsp.cpu.sync_point as u8
 }
 
-extern "C" fn rsp_helper_mtc0(
-    device: *mut device::Device,
-    ctx: *mut RspJitCtx,
-    opcode: u32,
-) -> u8 {
+extern "C" fn rsp_helper_mtc0(device: *mut device::Device, ctx: *mut RspJitCtx, opcode: u32) -> u8 {
     let device = unsafe { &mut *device };
     let ctx = unsafe { &mut *ctx };
     device.rsp.cpu.gpr[0] = 0;
@@ -260,7 +254,7 @@ fn is_branch_or_jump(opcode: u32) -> bool {
     match opcode >> 26 {
         0 => matches!(opcode & 0x3F, 8 | 9), // JR, JALR
         1 => matches!((opcode >> 16) & 0x1F, 0 | 1 | 16 | 17), // BLTZ, BGEZ, BLTZAL, BGEZAL
-        2..=7 => true, // J, JAL, BEQ, BNE, BLEZ, BGTZ
+        2..=7 => true,                       // J, JAL, BEQ, BNE, BLEZ, BGTZ
         _ => false,
     }
 }
@@ -331,8 +325,8 @@ fn discover_reachable_blocks(
                     queue.push_back(target);
                 }
                 // Conditional branches also fall through to pc + 8
-                let unconditional = matches!(op >> 26, 2 | 3)
-                    || ((op >> 26) == 0 && matches!(op & 0x3F, 8 | 9));
+                let unconditional =
+                    matches!(op >> 26, 2 | 3) || ((op >> 26) == 0 && matches!(op & 0x3F, 8 | 9));
                 if !unconditional {
                     let fall = pc.wrapping_add(8) & 0xFFC;
                     if leaders.insert(fall) {
@@ -383,15 +377,60 @@ impl RspJit {
                 .expect("declare RSP helper")
         };
 
-        let fn_call_vu = decl(&mut module, "rsp_helper_call_vu", &[ptr_ty, ptr_ty, types::I32], &[]);
-        let fn_call_su = decl(&mut module, "rsp_helper_call_su", &[ptr_ty, ptr_ty, types::I32], &[]);
-        let fn_mfc0 = decl(&mut module, "rsp_helper_mfc0", &[ptr_ty, ptr_ty, types::I32], &[types::I8]);
-        let fn_mtc0 = decl(&mut module, "rsp_helper_mtc0", &[ptr_ty, ptr_ty, types::I32], &[types::I8]);
-        let fn_lh_slow = decl(&mut module, "rsp_helper_lh_slow", &[ptr_ty, types::I32], &[types::I32]);
-        let fn_lhu_slow = decl(&mut module, "rsp_helper_lhu_slow", &[ptr_ty, types::I32], &[types::I32]);
-        let fn_lw_slow = decl(&mut module, "rsp_helper_lw_slow", &[ptr_ty, types::I32], &[types::I32]);
-        let fn_sh_slow = decl(&mut module, "rsp_helper_sh_slow", &[ptr_ty, types::I32, types::I32], &[]);
-        let fn_sw_slow = decl(&mut module, "rsp_helper_sw_slow", &[ptr_ty, types::I32, types::I32], &[]);
+        let fn_call_vu = decl(
+            &mut module,
+            "rsp_helper_call_vu",
+            &[ptr_ty, ptr_ty, types::I32],
+            &[],
+        );
+        let fn_call_su = decl(
+            &mut module,
+            "rsp_helper_call_su",
+            &[ptr_ty, ptr_ty, types::I32],
+            &[],
+        );
+        let fn_mfc0 = decl(
+            &mut module,
+            "rsp_helper_mfc0",
+            &[ptr_ty, ptr_ty, types::I32],
+            &[types::I8],
+        );
+        let fn_mtc0 = decl(
+            &mut module,
+            "rsp_helper_mtc0",
+            &[ptr_ty, ptr_ty, types::I32],
+            &[types::I8],
+        );
+        let fn_lh_slow = decl(
+            &mut module,
+            "rsp_helper_lh_slow",
+            &[ptr_ty, types::I32],
+            &[types::I32],
+        );
+        let fn_lhu_slow = decl(
+            &mut module,
+            "rsp_helper_lhu_slow",
+            &[ptr_ty, types::I32],
+            &[types::I32],
+        );
+        let fn_lw_slow = decl(
+            &mut module,
+            "rsp_helper_lw_slow",
+            &[ptr_ty, types::I32],
+            &[types::I32],
+        );
+        let fn_sh_slow = decl(
+            &mut module,
+            "rsp_helper_sh_slow",
+            &[ptr_ty, types::I32, types::I32],
+            &[],
+        );
+        let fn_sw_slow = decl(
+            &mut module,
+            "rsp_helper_sw_slow",
+            &[ptr_ty, types::I32, types::I32],
+            &[],
+        );
 
         let mut hot_helpers = FxHashMap::default();
         for &(name, _, rust_fn_addr) in &direct_table {
@@ -503,19 +542,40 @@ impl RspJit {
             .expect("declare RSP JIT fn");
 
         // Import helpers into this function
-        let h_call_vu = self.module.declare_func_in_func(self.fn_call_vu, &mut self.ctx.func);
-        let h_call_su = self.module.declare_func_in_func(self.fn_call_su, &mut self.ctx.func);
-        let h_mfc0 = self.module.declare_func_in_func(self.fn_mfc0, &mut self.ctx.func);
-        let h_mtc0 = self.module.declare_func_in_func(self.fn_mtc0, &mut self.ctx.func);
-        let h_lh_slow = self.module.declare_func_in_func(self.fn_lh_slow, &mut self.ctx.func);
-        let h_lhu_slow = self.module.declare_func_in_func(self.fn_lhu_slow, &mut self.ctx.func);
-        let h_lw_slow = self.module.declare_func_in_func(self.fn_lw_slow, &mut self.ctx.func);
-        let h_sh_slow = self.module.declare_func_in_func(self.fn_sh_slow, &mut self.ctx.func);
-        let h_sw_slow = self.module.declare_func_in_func(self.fn_sw_slow, &mut self.ctx.func);
+        let h_call_vu = self
+            .module
+            .declare_func_in_func(self.fn_call_vu, &mut self.ctx.func);
+        let h_call_su = self
+            .module
+            .declare_func_in_func(self.fn_call_su, &mut self.ctx.func);
+        let h_mfc0 = self
+            .module
+            .declare_func_in_func(self.fn_mfc0, &mut self.ctx.func);
+        let h_mtc0 = self
+            .module
+            .declare_func_in_func(self.fn_mtc0, &mut self.ctx.func);
+        let h_lh_slow = self
+            .module
+            .declare_func_in_func(self.fn_lh_slow, &mut self.ctx.func);
+        let h_lhu_slow = self
+            .module
+            .declare_func_in_func(self.fn_lhu_slow, &mut self.ctx.func);
+        let h_lw_slow = self
+            .module
+            .declare_func_in_func(self.fn_lw_slow, &mut self.ctx.func);
+        let h_sh_slow = self
+            .module
+            .declare_func_in_func(self.fn_sh_slow, &mut self.ctx.func);
+        let h_sw_slow = self
+            .module
+            .declare_func_in_func(self.fn_sw_slow, &mut self.ctx.func);
 
         let mut local_hot = FxHashMap::default();
         for (&rust_addr, &fid) in &self.hot_helpers {
-            local_hot.insert(rust_addr, self.module.declare_func_in_func(fid, &mut self.ctx.func));
+            local_hot.insert(
+                rust_addr,
+                self.module.declare_func_in_func(fid, &mut self.ctx.func),
+            );
         }
 
         let off_gpr = offset_of!(device::Device, rsp.cpu.gpr) as i32;
@@ -549,7 +609,9 @@ impl RspJit {
         let trusted = MemFlagsData::new().with_notrap();
         let init_cycles = fb.ins().load(types::I64, trusted, ctx_ptr, off_ctx_cycles);
         let init_last_ty = fb.ins().load(types::I8, trusted, ctx_ptr, off_ctx_last_ty);
-        let init_pipe_full = fb.ins().load(types::I8, trusted, ctx_ptr, off_ctx_pipe_full);
+        let init_pipe_full = fb
+            .ins()
+            .load(types::I8, trusted, ctx_ptr, off_ctx_pipe_full);
         fb.def_var(v_cycles, init_cycles);
         fb.def_var(v_last_ty, init_last_ty);
         fb.def_var(v_pipe_full, init_pipe_full);
@@ -808,8 +870,10 @@ impl Helpers {
         let trusted = MemFlagsData::new().with_notrap();
         let pc_val = fb.ins().iconst(types::I32, pc as i64);
         let r_val = fb.ins().iconst(types::I8, reason as i64);
-        fb.ins().store(trusted, pc_val, self.ctx_ptr, self.off_ctx_pc);
-        fb.ins().store(trusted, r_val, self.ctx_ptr, self.off_ctx_exit);
+        fb.ins()
+            .store(trusted, pc_val, self.ctx_ptr, self.off_ctx_pc);
+        fb.ins()
+            .store(trusted, r_val, self.ctx_ptr, self.off_ctx_exit);
         fb.ins().return_(&[]);
     }
 }
@@ -836,9 +900,12 @@ impl GprCache {
         if let Some(v) = self.vals[r] {
             return v;
         }
-        let v = fb
-            .ins()
-            .load(types::I32, MemFlagsData::new().with_notrap(), h.dev_ptr, h.off_gpr + (r as i32) * 4);
+        let v = fb.ins().load(
+            types::I32,
+            MemFlagsData::new().with_notrap(),
+            h.dev_ptr,
+            h.off_gpr + (r as i32) * 4,
+        );
         self.vals[r] = Some(v);
         v
     }
@@ -856,8 +923,12 @@ impl GprCache {
             return;
         }
         if let Some(v) = self.vals[r] {
-            fb.ins()
-                .store(MemFlagsData::new().with_notrap(), v, h.dev_ptr, h.off_gpr + (r as i32) * 4);
+            fb.ins().store(
+                MemFlagsData::new().with_notrap(),
+                v,
+                h.dev_ptr,
+                h.off_gpr + (r as i32) * 4,
+            );
         }
         self.dirty &= !(1u32 << r);
     }
@@ -868,8 +939,12 @@ impl GprCache {
             let r = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             if let Some(v) = self.vals[r] {
-                fb.ins()
-                    .store(MemFlagsData::new().with_notrap(), v, h.dev_ptr, h.off_gpr + (r as i32) * 4);
+                fb.ins().store(
+                    MemFlagsData::new().with_notrap(),
+                    v,
+                    h.dev_ptr,
+                    h.off_gpr + (r as i32) * 4,
+                );
             }
         }
         self.dirty = 0;
@@ -969,9 +1044,12 @@ impl VprCache {
         if let Some(v) = *field {
             return v;
         }
-        let v = fb
-            .ins()
-            .load(types::I16X8, MemFlagsData::new().with_notrap(), h.dev_ptr, off);
+        let v = fb.ins().load(
+            types::I16X8,
+            MemFlagsData::new().with_notrap(),
+            h.dev_ptr,
+            off,
+        );
         *field = Some(v);
         v
     }
@@ -1114,8 +1192,16 @@ fn emit_smul_lo_hi(fb: &mut FunctionBuilder, a: Value, b: Value) -> (Value, Valu
     let p_hi_b = fb.ins().bitcast(types::I8X16, MemFlagsData::new(), p_hi);
     let lo_mask: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29];
     let hi_mask: [u8; 16] = [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31];
-    let lo_imm = fb.func.dfg.immediates.push(ConstantData::from(lo_mask.as_slice()));
-    let hi_imm = fb.func.dfg.immediates.push(ConstantData::from(hi_mask.as_slice()));
+    let lo_imm = fb
+        .func
+        .dfg
+        .immediates
+        .push(ConstantData::from(lo_mask.as_slice()));
+    let hi_imm = fb
+        .func
+        .dfg
+        .immediates
+        .push(ConstantData::from(hi_mask.as_slice()));
     let lo_b = fb.ins().shuffle(p_lo_b, p_hi_b, lo_imm);
     let hi_b = fb.ins().shuffle(p_lo_b, p_hi_b, hi_imm);
     let lo = fb.ins().bitcast(types::I16X8, MemFlagsData::new(), lo_b);
@@ -1137,8 +1223,16 @@ fn emit_umul_lo_hi(fb: &mut FunctionBuilder, a: Value, b: Value) -> (Value, Valu
     let p_hi_b = fb.ins().bitcast(types::I8X16, MemFlagsData::new(), p_hi);
     let lo_mask: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29];
     let hi_mask: [u8; 16] = [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31];
-    let lo_imm = fb.func.dfg.immediates.push(ConstantData::from(lo_mask.as_slice()));
-    let hi_imm = fb.func.dfg.immediates.push(ConstantData::from(hi_mask.as_slice()));
+    let lo_imm = fb
+        .func
+        .dfg
+        .immediates
+        .push(ConstantData::from(lo_mask.as_slice()));
+    let hi_imm = fb
+        .func
+        .dfg
+        .immediates
+        .push(ConstantData::from(hi_mask.as_slice()));
     let lo_b = fb.ins().shuffle(p_lo_b, p_hi_b, lo_imm);
     let hi_b = fb.ins().shuffle(p_lo_b, p_hi_b, hi_imm);
     let lo = fb.ins().bitcast(types::I16X8, MemFlagsData::new(), lo_b);
@@ -1148,12 +1242,7 @@ fn emit_umul_lo_hi(fb: &mut FunctionBuilder, a: Value, b: Value) -> (Value, Valu
 
 /// Native portable Cranelift `I16X8` SIMD lowering for hot RSP VU vector instructions.
 /// Returns `true` if lowered natively, `false` to fall back to `rsp_vu_instructions::*`.
-fn emit_rsp_vu_simd(
-    fb: &mut FunctionBuilder,
-    h: &Helpers,
-    vc: &mut VprCache,
-    opcode: u32,
-) -> bool {
+fn emit_rsp_vu_simd(fb: &mut FunctionBuilder, h: &Helpers, vc: &mut VprCache, opcode: u32) -> bool {
     let func = opcode & 0x3F;
     let vt_idx = ((opcode >> 16) & 0x1F) as usize;
     let ve = ((opcode >> 21) & 0xF) as usize;
@@ -1251,8 +1340,16 @@ fn emit_rsp_vu_simd(
             let p_hi_b = fb.ins().bitcast(types::I8X16, MemFlagsData::new(), p_hi);
             let lo_mask: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29];
             let hi_mask: [u8; 16] = [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31];
-            let lo_imm = fb.func.dfg.immediates.push(ConstantData::from(lo_mask.as_slice()));
-            let hi_imm = fb.func.dfg.immediates.push(ConstantData::from(hi_mask.as_slice()));
+            let lo_imm = fb
+                .func
+                .dfg
+                .immediates
+                .push(ConstantData::from(lo_mask.as_slice()));
+            let hi_imm = fb
+                .func
+                .dfg
+                .immediates
+                .push(ConstantData::from(hi_mask.as_slice()));
             let accm_b = fb.ins().shuffle(p_lo_b, p_hi_b, lo_imm);
             let acch_b = fb.ins().shuffle(p_lo_b, p_hi_b, hi_imm);
             let accm = fb.ins().bitcast(types::I16X8, MemFlagsData::new(), accm_b);
@@ -1732,7 +1829,9 @@ fn emit_rsp_branch_eval(
             let v_rs = regs.read(fb, h, rs);
             let cond = match rt {
                 0 => fb.ins().icmp_imm_s(IntCC::SignedLessThan, v_rs, 0), // BLTZ
-                1 => fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, v_rs, 0), // BGEZ
+                1 => fb
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, v_rs, 0), // BGEZ
                 16 => {
                     let c = fb.ins().icmp_imm_s(IntCC::SignedLessThan, v_rs, 0);
                     let lp = fb.ins().iconst(types::I32, link_pc as i64);
@@ -1740,7 +1839,9 @@ fn emit_rsp_branch_eval(
                     c
                 }
                 17 => {
-                    let c = fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, v_rs, 0);
+                    let c = fb
+                        .ins()
+                        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, v_rs, 0);
                     let lp = fb.ins().iconst(types::I32, link_pc as i64);
                     regs.write(31, lp);
                     c
@@ -1842,21 +1943,33 @@ fn emit_rsp_normal_op(
                     // SLL (and NOP when rd==0)
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
-                        let res = if sa == 0 { v } else { fb.ins().ishl_imm_s(v, sa) };
+                        let res = if sa == 0 {
+                            v
+                        } else {
+                            fb.ins().ishl_imm_s(v, sa)
+                        };
                         regs.write(rd, res);
                     }
                 }
                 2 => {
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
-                        let res = if sa == 0 { v } else { fb.ins().ushr_imm_s(v, sa) };
+                        let res = if sa == 0 {
+                            v
+                        } else {
+                            fb.ins().ushr_imm_s(v, sa)
+                        };
                         regs.write(rd, res);
                     }
                 }
                 3 => {
                     if rd != 0 {
                         let v = regs.read(fb, h, rt);
-                        let res = if sa == 0 { v } else { fb.ins().sshr_imm_s(v, sa) };
+                        let res = if sa == 0 {
+                            v
+                        } else {
+                            fb.ins().sshr_imm_s(v, sa)
+                        };
                         regs.write(rd, res);
                     }
                 }
@@ -1962,7 +2075,9 @@ fn emit_rsp_normal_op(
         10 => {
             if rt != 0 {
                 let a = regs.read(fb, h, rs);
-                let c = fb.ins().icmp_imm_s(IntCC::SignedLessThan, a, imm_i16 as i64);
+                let c = fb
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedLessThan, a, imm_i16 as i64);
                 let res = fb.ins().uextend(types::I32, c);
                 regs.write(rt, res);
             }
@@ -1970,9 +2085,9 @@ fn emit_rsp_normal_op(
         11 => {
             if rt != 0 {
                 let a = regs.read(fb, h, rs);
-                let c = fb
-                    .ins()
-                    .icmp_imm_s(IntCC::UnsignedLessThan, a, imm_i16 as i32 as u32 as i64);
+                let c =
+                    fb.ins()
+                        .icmp_imm_s(IntCC::UnsignedLessThan, a, imm_i16 as i32 as u32 as i64);
                 let res = fb.ins().uextend(types::I32, c);
                 regs.write(rt, res);
             }
@@ -2028,7 +2143,9 @@ fn emit_rsp_normal_op(
                 let merge_blk = fb.create_block();
                 fb.append_block_param(merge_blk, types::I32);
 
-                let ok = fb.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, addr, 0xFFE);
+                let ok = fb
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, addr, 0xFFE);
                 fb.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
 
                 fb.switch_to_block(fast_blk);
@@ -2044,7 +2161,11 @@ fn emit_rsp_normal_op(
                 fb.ins().jump(merge_blk, &[res_fast.into()]);
 
                 fb.switch_to_block(slow_blk);
-                let callee = if op_hi == 33 { h.h_lh_slow } else { h.h_lhu_slow };
+                let callee = if op_hi == 33 {
+                    h.h_lh_slow
+                } else {
+                    h.h_lhu_slow
+                };
                 let call = fb.ins().call(callee, &[h.dev_ptr, addr]);
                 let res_slow = fb.inst_results(call)[0];
                 fb.ins().jump(merge_blk, &[res_slow.into()]);
@@ -2063,7 +2184,9 @@ fn emit_rsp_normal_op(
                 let merge_blk = fb.create_block();
                 fb.append_block_param(merge_blk, types::I32);
 
-                let ok = fb.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, addr, 0xFFC);
+                let ok = fb
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, addr, 0xFFC);
                 fb.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
 
                 fb.switch_to_block(fast_blk);
@@ -2100,7 +2223,9 @@ fn emit_rsp_normal_op(
             let slow_blk = fb.create_block();
             let merge_blk = fb.create_block();
 
-            let ok = fb.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, addr, 0xFFE);
+            let ok = fb
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, addr, 0xFFE);
             fb.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
 
             fb.switch_to_block(fast_blk);
@@ -2125,7 +2250,9 @@ fn emit_rsp_normal_op(
             let slow_blk = fb.create_block();
             let merge_blk = fb.create_block();
 
-            let ok = fb.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, addr, 0xFFC);
+            let ok = fb
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, addr, 0xFFC);
             fb.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
 
             fb.switch_to_block(fast_blk);

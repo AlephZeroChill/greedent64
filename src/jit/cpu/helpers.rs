@@ -2,8 +2,8 @@
 
 use super::{
     BYTE_XOR, CpuJitCtx, DS_NOT_TAKEN, DS_TAKEN, EXIT_CONTINUE, EXIT_EVENT, EXIT_EXCEPTION,
-    HALF_XOR, MAX_BLOCK_INSNS, MAX_LOOP_BLOCKS, MEM_LB, MEM_LBU, MEM_LD, MEM_LDC1, MEM_LH,
-    MEM_LHU, MEM_LW, MEM_LWC1, MEM_LWU, MEM_SB, MEM_SD, MEM_SDC1, MEM_SH, MEM_SW, MEM_SWC1,
+    HALF_XOR, MAX_BLOCK_INSNS, MAX_LOOP_BLOCKS, MEM_LB, MEM_LBU, MEM_LD, MEM_LDC1, MEM_LH, MEM_LHU,
+    MEM_LW, MEM_LWC1, MEM_LWU, MEM_SB, MEM_SD, MEM_SDC1, MEM_SH, MEM_SW, MEM_SWC1,
 };
 use crate::device;
 use rustc_hash::FxHashSet;
@@ -90,7 +90,10 @@ pub(super) extern "C" fn cpu_helper_mem_slow(
 
     // Fast sub-path: aligned KSEG0 store to a page containing compiled code (possible SMC)
     if (virt & kseg0_mask) == 0xFFFF_FFFF_8000_0000
-        && matches!(kind, MEM_SB | MEM_SH | MEM_SW | MEM_SD | MEM_SWC1 | MEM_SDC1)
+        && matches!(
+            kind,
+            MEM_SB | MEM_SH | MEM_SW | MEM_SD | MEM_SWC1 | MEM_SDC1
+        )
     {
         let phys = (virt & (rdram_len - 1)) as usize;
         match kind {
@@ -579,4 +582,3 @@ pub(super) fn discover_block_or_loop(rdram: &[u8], entry_pc: u64) -> (Vec<u64>, 
     order.sort_unstable();
     (order, uses_cop1)
 }
-

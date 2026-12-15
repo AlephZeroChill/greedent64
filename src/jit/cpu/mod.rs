@@ -15,11 +15,11 @@
 //!   bounded `JITModule::free_memory()` code-cache reclamation.
 
 use crate::device;
-use crate::jit::{CPU_JIT_PAGES, CPU_JIT_PAGE_WORDS, CpuTracking};
+use crate::jit::{CPU_JIT_PAGE_WORDS, CPU_JIT_PAGES, CpuTracking};
+use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Type, types};
 use cranelift_codegen::isa::CallConv;
-use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
@@ -177,7 +177,6 @@ pub struct CpuJit {
 // SAFETY: CpuJit is exclusively owned by a single Device (never shared concurrently).
 unsafe impl Send for CpuJit {}
 
-
 mod cop1;
 mod emit;
 mod helpers;
@@ -240,7 +239,15 @@ impl CpuCompiler {
         let fn_mem_slow = decl(
             &mut module,
             "cpu_helper_mem_slow",
-            &[ptr_ty, ptr_ty, types::I32, types::I32, types::I64, types::I64, types::I64],
+            &[
+                ptr_ty,
+                ptr_ty,
+                types::I32,
+                types::I32,
+                types::I64,
+                types::I64,
+                types::I64,
+            ],
             Some(types::I8),
         );
         let fn_mtc0 = decl(
@@ -252,15 +259,52 @@ impl CpuCompiler {
         let fn_exec_op = decl(
             &mut module,
             "cpu_helper_exec_op",
-            &[ptr_ty, ptr_ty, types::I32, types::I64, types::I8, types::I64],
+            &[
+                ptr_ty,
+                ptr_ty,
+                types::I32,
+                types::I64,
+                types::I8,
+                types::I64,
+            ],
             Some(types::I8),
         );
-        let fn_div = decl(&mut module, "cpu_helper_div", &[ptr_ty, types::I64, types::I64], None);
-        let fn_divu = decl(&mut module, "cpu_helper_divu", &[ptr_ty, types::I64, types::I64], None);
-        let fn_dmult = decl(&mut module, "cpu_helper_dmult", &[ptr_ty, types::I64, types::I64], None);
-        let fn_dmultu = decl(&mut module, "cpu_helper_dmultu", &[ptr_ty, types::I64, types::I64], None);
-        let fn_ddiv = decl(&mut module, "cpu_helper_ddiv", &[ptr_ty, types::I64, types::I64], None);
-        let fn_ddivu = decl(&mut module, "cpu_helper_ddivu", &[ptr_ty, types::I64, types::I64], None);
+        let fn_div = decl(
+            &mut module,
+            "cpu_helper_div",
+            &[ptr_ty, types::I64, types::I64],
+            None,
+        );
+        let fn_divu = decl(
+            &mut module,
+            "cpu_helper_divu",
+            &[ptr_ty, types::I64, types::I64],
+            None,
+        );
+        let fn_dmult = decl(
+            &mut module,
+            "cpu_helper_dmult",
+            &[ptr_ty, types::I64, types::I64],
+            None,
+        );
+        let fn_dmultu = decl(
+            &mut module,
+            "cpu_helper_dmultu",
+            &[ptr_ty, types::I64, types::I64],
+            None,
+        );
+        let fn_ddiv = decl(
+            &mut module,
+            "cpu_helper_ddiv",
+            &[ptr_ty, types::I64, types::I64],
+            None,
+        );
+        let fn_ddivu = decl(
+            &mut module,
+            "cpu_helper_ddivu",
+            &[ptr_ty, types::I64, types::I64],
+            None,
+        );
 
         let ctx = module.make_context();
         Self {
@@ -355,15 +399,33 @@ impl CpuCompiler {
             .expect("declare CPU JIT fn");
 
         let tail_sig = self.ctx.func.import_signature(make_tail_sig(ptr_ty));
-        let h_mem_slow = self.module.declare_func_in_func(self.fn_mem_slow, &mut self.ctx.func);
-        let h_mtc0 = self.module.declare_func_in_func(self.fn_mtc0, &mut self.ctx.func);
-        let h_exec_op = self.module.declare_func_in_func(self.fn_exec_op, &mut self.ctx.func);
-        let h_div = self.module.declare_func_in_func(self.fn_div, &mut self.ctx.func);
-        let h_divu = self.module.declare_func_in_func(self.fn_divu, &mut self.ctx.func);
-        let h_dmult = self.module.declare_func_in_func(self.fn_dmult, &mut self.ctx.func);
-        let h_dmultu = self.module.declare_func_in_func(self.fn_dmultu, &mut self.ctx.func);
-        let h_ddiv = self.module.declare_func_in_func(self.fn_ddiv, &mut self.ctx.func);
-        let h_ddivu = self.module.declare_func_in_func(self.fn_ddivu, &mut self.ctx.func);
+        let h_mem_slow = self
+            .module
+            .declare_func_in_func(self.fn_mem_slow, &mut self.ctx.func);
+        let h_mtc0 = self
+            .module
+            .declare_func_in_func(self.fn_mtc0, &mut self.ctx.func);
+        let h_exec_op = self
+            .module
+            .declare_func_in_func(self.fn_exec_op, &mut self.ctx.func);
+        let h_div = self
+            .module
+            .declare_func_in_func(self.fn_div, &mut self.ctx.func);
+        let h_divu = self
+            .module
+            .declare_func_in_func(self.fn_divu, &mut self.ctx.func);
+        let h_dmult = self
+            .module
+            .declare_func_in_func(self.fn_dmult, &mut self.ctx.func);
+        let h_dmultu = self
+            .module
+            .declare_func_in_func(self.fn_dmultu, &mut self.ctx.func);
+        let h_ddiv = self
+            .module
+            .declare_func_in_func(self.fn_ddiv, &mut self.ctx.func);
+        let h_ddivu = self
+            .module
+            .declare_func_in_func(self.fn_ddivu, &mut self.ctx.func);
 
         {
             let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
@@ -436,7 +498,9 @@ impl CpuCompiler {
             let trusted = MemFlagsData::new().with_notrap();
 
             if uses_cop1 {
-                let status = fb.ins().load(types::I64, trusted, dev_ptr, h.off_cop0_status);
+                let status = fb
+                    .ins()
+                    .load(types::I64, trusted, dev_ptr, h.off_cop0_status);
                 let mask = (device::cop0::COP0_STATUS_CU1 | device::cop0::COP0_STATUS_FR) as i64;
                 let expected = (device::cop0::COP0_STATUS_CU1
                     | if fr_mode {
@@ -540,7 +604,14 @@ impl CpuCompiler {
                             let mut tc = 0u64;
                             let tv = fb.ins().iconst(types::I64, target as i64);
                             emit_cpu_op(
-                                &mut fb, &h, &mut regs, &mut tc, ds_pc, ds_op, DS_TAKEN, tv,
+                                &mut fb,
+                                &h,
+                                &mut regs,
+                                &mut tc,
+                                ds_pc,
+                                ds_op,
+                                DS_TAKEN,
+                                tv,
                                 Some(target),
                             );
                             tc += count_per_op as u64;
@@ -588,7 +659,8 @@ impl CpuCompiler {
 
                                     fb.switch_to_block(bad_blk);
                                     regs.flush_dirty_nonmut(&mut fb, &h);
-                                    let mut undo = pending_cycles.saturating_sub(count_per_op as u64);
+                                    let mut undo =
+                                        pending_cycles.saturating_sub(count_per_op as u64);
                                     flush_cycles(&mut fb, &h, &mut undo);
                                     h.emit_return_imm(&mut fb, pc, EXIT_INTERP_STEP);
 
@@ -643,8 +715,15 @@ impl CpuCompiler {
                                         let mut c1 = 0u64;
                                         let tv = fb.ins().iconst(types::I64, target as i64);
                                         emit_cpu_op(
-                                            &mut fb, &h, &mut regs, &mut c1, ds_pc, ds_op,
-                                            DS_TAKEN, tv, Some(target),
+                                            &mut fb,
+                                            &h,
+                                            &mut regs,
+                                            &mut c1,
+                                            ds_pc,
+                                            ds_op,
+                                            DS_TAKEN,
+                                            tv,
+                                            Some(target),
                                         );
                                         c1 += count_per_op as u64;
                                         flush_cycles(&mut fb, &h, &mut c1);
@@ -657,8 +736,15 @@ impl CpuCompiler {
                                         let mut c2 = 0u64;
                                         let fv = fb.ins().iconst(types::I64, fall_pc as i64);
                                         emit_cpu_op(
-                                            &mut fb, &h, &mut regs, &mut c2, ds_pc, ds_op,
-                                            DS_NOT_TAKEN, fv, Some(fall_pc),
+                                            &mut fb,
+                                            &h,
+                                            &mut regs,
+                                            &mut c2,
+                                            ds_pc,
+                                            ds_op,
+                                            DS_NOT_TAKEN,
+                                            fv,
+                                            Some(fall_pc),
                                         );
                                         c2 += count_per_op as u64;
                                         flush_cycles(&mut fb, &h, &mut c2);
@@ -757,7 +843,6 @@ fn flush_cycles(fb: &mut FunctionBuilder, h: &CpuHelpers, pending: &mut u64) {
     }
 }
 
-
 // ============================================================================
 // CpuJit state management (synchronous compile, targeted L1 clear, reclaim)
 // ============================================================================
@@ -790,7 +875,12 @@ impl CpuJit {
             allow_tail_chain,
             count_per_op,
             orphaned_compiles: 0,
-            l1: Box::new([L1Entry { pc: EMPTY_L1_PC, func: 0 }; L1_CACHE_SIZE]),
+            l1: Box::new(
+                [L1Entry {
+                    pc: EMPTY_L1_PC,
+                    func: 0,
+                }; L1_CACHE_SIZE],
+            ),
             pages,
             stats_enabled: std::env::var_os("GOPHER64_JIT_STATS").is_some(),
             stat_compiles: 0,
@@ -823,7 +913,10 @@ impl CpuJit {
                 m &= m - 1;
                 let l1_idx = (page_base_idx + (chunk << 6) + bit) & L1_CACHE_MASK;
                 if ((self.l1[l1_idx].pc & 0x1FFF_FFFF) >> 12) as usize == page_idx {
-                    self.l1[l1_idx] = L1Entry { pc: EMPTY_L1_PC, func: 0 };
+                    self.l1[l1_idx] = L1Entry {
+                        pc: EMPTY_L1_PC,
+                        func: 0,
+                    };
                 }
             }
         }
@@ -833,7 +926,10 @@ impl CpuJit {
     #[inline(never)]
     fn reclaim_code_cache(&mut self, tracking: &mut CpuTracking) {
         self.stat_reclaims += 1;
-        self.l1.fill(L1Entry { pc: EMPTY_L1_PC, func: 0 });
+        self.l1.fill(L1Entry {
+            pc: EMPTY_L1_PC,
+            func: 0,
+        });
         for page in &mut self.pages {
             *page = None;
         }
@@ -850,7 +946,10 @@ impl CpuJit {
     pub(super) fn flush_dirty(&mut self, rdram: &[u8], tracking: &mut CpuTracking) {
         if tracking.invalidate_all {
             self.stat_flush_alls += 1;
-            self.l1.fill(L1Entry { pc: EMPTY_L1_PC, func: 0 });
+            self.l1.fill(L1Entry {
+                pc: EMPTY_L1_PC,
+                func: 0,
+            });
             for page in &mut self.pages {
                 if let Some(p) = page.take() {
                     self.orphaned_compiles += p.compiled_count as u64;
@@ -1017,11 +1116,8 @@ impl CpuJit {
 fn step_cpu_interpreter_one(device: &mut device::Device) {
     device.cpu.gpr[0] = 0;
     let (cached, err);
-    (device.cpu.pc_phys, cached, err) = device::memory::translate_address(
-        device,
-        device.cpu.pc,
-        device::memory::AccessType::Read,
-    );
+    (device.cpu.pc_phys, cached, err) =
+        device::memory::translate_address(device, device.cpu.pc, device::memory::AccessType::Read);
     if err {
         return;
     }
@@ -1252,7 +1348,8 @@ pub fn run(device: &mut device::Device) {
             EXIT_EVENT => {
                 device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
                 device.cpu.pc = ctx.pc;
-                if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count {
+                if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count
+                {
                     device::events::trigger_event(device);
                 }
                 ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
@@ -1275,7 +1372,8 @@ pub fn run(device: &mut device::Device) {
             EXIT_EXCEPTION => {
                 device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
                 device.cpu.pc = ctx.pc;
-                if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count {
+                if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count
+                {
                     device::events::trigger_event(device);
                 }
                 ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];

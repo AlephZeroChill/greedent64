@@ -1,6 +1,8 @@
 //! Architectural lockstep differential verifier (`GOPHER64_VERIFY_CPU_JIT=1`).
 
-use super::helpers::{discover_block_or_loop, flush_and_invalidate_dcache, is_branch_or_jump, read_rdram_word};
+use super::helpers::{
+    discover_block_or_loop, flush_and_invalidate_dcache, is_branch_or_jump, read_rdram_word,
+};
 use super::{
     CpuJit, CpuJitCtx, EXIT_CONTINUE, EXIT_EVENT, EXIT_EXCEPTION, EXIT_INTERP_STEP,
     MAX_BLOCK_INSNS, step_cpu_interpreter_one,
@@ -180,10 +182,25 @@ pub(super) fn run_verified(device: &mut device::Device) {
                         r, pre_pc, jit_pc, jit_gpr[r], device.cpu.gpr[r]
                     );
                 }
-                assert_eq!(jit_hi, device.cpu.hi, "CPU JIT HI mismatch at {:#x}", pre_pc);
-                assert_eq!(jit_lo, device.cpu.lo, "CPU JIT LO mismatch at {:#x}", pre_pc);
-                assert_eq!(jit_status, device.cpu.cop0.regs[device::cop0::COP0_STATUS_REG]);
-                assert_eq!(jit_fcr31, device.cpu.cop1.fcr31, "CPU JIT FCR31 mismatch at {:#x}", pre_pc);
+                assert_eq!(
+                    jit_hi, device.cpu.hi,
+                    "CPU JIT HI mismatch at {:#x}",
+                    pre_pc
+                );
+                assert_eq!(
+                    jit_lo, device.cpu.lo,
+                    "CPU JIT LO mismatch at {:#x}",
+                    pre_pc
+                );
+                assert_eq!(
+                    jit_status,
+                    device.cpu.cop0.regs[device::cop0::COP0_STATUS_REG]
+                );
+                assert_eq!(
+                    jit_fcr31, device.cpu.cop1.fcr31,
+                    "CPU JIT FCR31 mismatch at {:#x}",
+                    pre_pc
+                );
                 for f in 0..32 {
                     assert_eq!(
                         jit_fgr[f], device.cpu.cop1.fgr[f],
@@ -216,12 +233,14 @@ pub(super) fn run_verified(device: &mut device::Device) {
 
         match ctx.exit_reason {
             EXIT_CONTINUE => {
-                if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count {
+                if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count
+                {
                     device::events::trigger_event(device);
                 }
             }
             EXIT_EVENT | EXIT_EXCEPTION => {
-                if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count {
+                if device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] > device.cpu.next_event_count
+                {
                     device::events::trigger_event(device);
                 }
             }
