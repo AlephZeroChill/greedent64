@@ -137,7 +137,7 @@ pub struct SpeedLimiter {
 impl Default for SpeedLimiter {
     fn default() -> Self {
         Self {
-            limit_freq: 2,
+            limit_freq: 1,
             limit_freq_check: std::time::Instant::now(),
             frame_counter: 0,
             enabled: true,

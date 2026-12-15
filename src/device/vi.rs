@@ -17,7 +17,7 @@ const VI_V_START_REG: usize = 10;
 const VI_REGS_COUNT: usize = 14;
 const VI_V_MASK: u32 = 0x3ff;
 const VI_TYPE_MASK: u32 = 3;
-const MAX_LIMIT_FREQ: u64 = 3;
+const MAX_LIMIT_FREQ: u64 = 1;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Vi {
@@ -320,11 +320,18 @@ fn speed_limiter(device: &mut device::Device) {
                 //println!("did not sleep");
                 device.ui.speed_limiter.min_wait_time = std::time::Duration::from_secs(0);
             }
-            let mut next = deadline + interval;
             let t = std::time::Instant::now();
-            while next <= t {
-                next += interval;
-            }
+            let next = if now < deadline || device.netplay.is_some() {
+                let mut n = deadline + interval;
+                while n <= t {
+                    n += interval;
+                }
+                n
+            } else {
+                // After a transient hitch in local play, re-anchor to `t + interval` so the
+                // immediately following frame does not burst early into a Mailbox swapchain.
+                t + interval
+            };
             device.ui.speed_limiter.next_pace_deadline = Some(next);
         }
     }

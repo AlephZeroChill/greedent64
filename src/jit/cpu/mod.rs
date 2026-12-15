@@ -1111,33 +1111,23 @@ impl CpuJit {
             } else {
                 COMPILE_THRESHOLD
             };
-            if c < threshold {
+            if c < threshold || tracking.tier0_compile_budget == 0 {
                 return 0;
             }
+            tracking.tier0_compile_budget -= 1;
         }
 
-        // First compile: in rollback/netplay mode (`force_compile`), compile immediately with
-        // Tier-0 (`opt_level=none` / fastalloc) so cold blocks avoid `regalloc2::ion` + `EgraphPass`
-        // while remaining 100% bit-identical to Tier-1. Offline mode already passed the hit
-        // threshold so it compiles directly to Tier-1.
-        let compile_tier1 = !force_compile;
-        let (f, words_mask) = if compile_tier1 {
-            self.compiler_t1.compile_block(
-                rdram,
-                entry_pc,
-                fr_mode,
-                allow_tail_chain,
-                self.count_per_op,
-            )
-        } else {
-            self.compiler_t0.compile_block(
-                rdram,
-                entry_pc,
-                fr_mode,
-                allow_tail_chain,
-                self.count_per_op,
-            )
-        };
+        // First compile: always compile with Tier-0 (`opt_level=none` / fastalloc) so cold
+        // blocks avoid synchronous `regalloc2::ion` + `EgraphPass` frame hitches in both local
+        // play and rollback/netplay, while remaining 100% bit-identical to Tier-1. Hot blocks
+        // promote to Tier-1 (`opt_level=speed`) with a tight per-frame budget once hits >= 128.
+        let (f, words_mask) = self.compiler_t0.compile_block(
+            rdram,
+            entry_pc,
+            fr_mode,
+            allow_tail_chain,
+            self.count_per_op,
+        );
 
         let page = self.pages[page_idx].as_mut().unwrap();
         if page.entries[word_idx] == 0 {
@@ -1145,12 +1135,7 @@ impl CpuJit {
         }
         page.entries[word_idx] = f;
         page.compiled_mask[chunk] |= bit;
-        if compile_tier1 {
-            page.tier1_mask[chunk] |= bit;
-            self.stat_tier1_compiles += 1;
-        } else {
-            page.hits[word_idx] = 1;
-        }
+        page.hits[word_idx] = 1;
         for k in 0..16 {
             page.code_words[k] |= words_mask[k];
             tracking.code_words[page_idx][k] |= words_mask[k];
@@ -1158,12 +1143,6 @@ impl CpuJit {
         tracking.code_pages[page_idx >> 6] |= 1u64 << (page_idx & 63);
         tracking.code_page_flags[page_idx] = 1;
         page.words_hash = Self::hash_rdram_page_words(rdram, page_idx, &page.code_words);
-
-        if compile_tier1 && allow_tail_chain {
-            let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
-            self.l1[l1_idx].func = f;
-            self.l1[l1_idx].pc = entry_pc;
-        }
 
         self.stat_compiles += 1;
         if self.stats_enabled && self.stat_compiles.is_multiple_of(500) {

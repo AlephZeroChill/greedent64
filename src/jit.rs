@@ -43,6 +43,8 @@ pub(crate) struct CpuTracking {
     pub(crate) any_dirty: bool,
     pub(crate) invalidate_all: bool,
     pub(crate) verify_all: bool,
+    /// Remaining Tier-0 compiles allowed in the current local-play frame (reset in `begin_frame`).
+    pub(crate) tier0_compile_budget: u32,
     /// Remaining Tier-1 promotions allowed in the current visible frame (reset in `begin_frame`).
     pub(crate) tier1_promote_budget: u32,
 }
@@ -58,7 +60,8 @@ impl CpuTracking {
             any_dirty: false,
             invalidate_all,
             verify_all: false,
-            tier1_promote_budget: 16,
+            tier0_compile_budget: 16,
+            tier1_promote_budget: 4,
         }
     }
 }
@@ -120,7 +123,8 @@ impl Default for JitState {
 impl JitState {
     #[inline(always)]
     pub fn begin_frame(&mut self) {
-        self.cpu_tracking.tier1_promote_budget = 16;
+        self.cpu_tracking.tier0_compile_budget = 16;
+        self.cpu_tracking.tier1_promote_budget = 4;
     }
 
     #[inline(always)]
