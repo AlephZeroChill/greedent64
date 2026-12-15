@@ -42,6 +42,7 @@ const EXIT_CONTINUE: u8 = 0;
 const EXIT_EVENT: u8 = 1;
 const EXIT_INTERP_STEP: u8 = 2;
 const EXIT_EXCEPTION: u8 = 3;
+const EXIT_COLD_BLOCK: u8 = 4;
 
 // Slow memory access kinds
 const MEM_LB: u8 = 0;
@@ -519,7 +520,7 @@ impl CpuCompiler {
                 fb.ins().brif(ok, ok_blk, &[], bad_blk, &[]);
 
                 fb.switch_to_block(bad_blk);
-                h.emit_return_imm(&mut fb, entry_pc, EXIT_INTERP_STEP);
+                h.emit_return_imm(&mut fb, entry_pc, EXIT_COLD_BLOCK);
 
                 fb.switch_to_block(ok_blk);
             }
@@ -1254,6 +1255,495 @@ fn step_cpu_interpreter_one(device: &mut device::Device) {
     }
 }
 
+/// Execute one non-branch instruction inside a cold KSEG0 basic block with exact JIT cycle,
+/// direct-RDRAM, and helper-exit semantics so cold interpretation is 100% bit- and cycle-identical
+/// to Cranelift Tier-0/Tier-1 compiled code (zero rollback or netplay divergence).
+/// Returns `true` iff `ctx` was populated with an early block exit (`EXIT_*`).
+#[allow(clippy::too_many_arguments)]
+fn exec_cold_jit_op(
+    device: &mut device::Device,
+    ctx: &mut CpuJitCtx,
+    op: u32,
+    instr_pc: u64,
+    ds_tag: u8,
+    ds_target: u64,
+    after_pc: Option<u64>,
+    step_cycles: u64,
+) -> bool {
+    if op == 0 {
+        return false;
+    }
+
+    let major = op >> 26;
+    let rs = ((op >> 21) & 0x1F) as usize;
+    let rt = ((op >> 16) & 0x1F) as usize;
+    let rd = ((op >> 11) & 0x1F) as usize;
+
+    // Aligned KSEG0 loads & stores: match `emit_fast_load` / `emit_fast_store` directly
+    // (direct RDRAM access, zero DCache cycles, inline `rdram_dirty` + SMC check).
+    let mem_kind: Option<(u8, u64, bool)> = match major {
+        32 => Some((MEM_LB, 0, false)),
+        36 => Some((MEM_LBU, 0, false)),
+        33 => Some((MEM_LH, 1, false)),
+        37 => Some((MEM_LHU, 1, false)),
+        35 => Some((MEM_LW, 3, false)),
+        39 => Some((MEM_LWU, 3, false)),
+        55 => Some((MEM_LD, 7, false)),
+        49 => Some((MEM_LWC1, 3, true)),
+        53 => Some((MEM_LDC1, 7, true)),
+        40 => Some((MEM_SB, 0, false)),
+        41 => Some((MEM_SH, 1, false)),
+        43 => Some((MEM_SW, 3, false)),
+        63 => Some((MEM_SD, 7, false)),
+        57 => Some((MEM_SWC1, 3, true)),
+        61 => Some((MEM_SDC1, 7, true)),
+        _ => None,
+    };
+
+    if let Some((kind, align_mask, is_cop1)) = mem_kind {
+        if is_cop1
+            && (device.cpu.cop0.regs[device::cop0::COP0_STATUS_REG] & device::cop0::COP0_STATUS_CU1)
+                == 0
+        {
+            ctx.pc = instr_pc;
+            ctx.exit_reason = EXIT_INTERP_STEP;
+            return true;
+        }
+        let imm = op as u16 as i16 as i64 as u64;
+        let virt = device.cpu.gpr[rs].wrapping_add(imm);
+        let rdram_len = device.rdram.mem.len() as u64;
+        let range_mask = !(rdram_len - 1);
+        if (virt & (range_mask | align_mask)) == 0xFFFF_FFFF_8000_0000 {
+            let phys = (virt & (rdram_len - 1)) as usize;
+            match kind {
+                MEM_LB => {
+                    if rt != 0 {
+                        let b = device.rdram.mem[phys ^ (BYTE_XOR as usize)] as i8;
+                        device.cpu.gpr[rt] = b as i64 as u64;
+                    }
+                    return false;
+                }
+                MEM_LBU => {
+                    if rt != 0 {
+                        device.cpu.gpr[rt] = device.rdram.mem[phys ^ (BYTE_XOR as usize)] as u64;
+                    }
+                    return false;
+                }
+                MEM_LH => {
+                    if rt != 0 {
+                        let off = phys ^ (HALF_XOR as usize);
+                        let h =
+                            i16::from_ne_bytes(device.rdram.mem[off..off + 2].try_into().unwrap());
+                        device.cpu.gpr[rt] = h as i64 as u64;
+                    }
+                    return false;
+                }
+                MEM_LHU => {
+                    if rt != 0 {
+                        let off = phys ^ (HALF_XOR as usize);
+                        let h =
+                            u16::from_ne_bytes(device.rdram.mem[off..off + 2].try_into().unwrap());
+                        device.cpu.gpr[rt] = h as u64;
+                    }
+                    return false;
+                }
+                MEM_LW => {
+                    if rt != 0 {
+                        let w = i32::from_ne_bytes(
+                            device.rdram.mem[phys..phys + 4].try_into().unwrap(),
+                        );
+                        device.cpu.gpr[rt] = w as i64 as u64;
+                    }
+                    return false;
+                }
+                MEM_LWU => {
+                    if rt != 0 {
+                        let w = u32::from_ne_bytes(
+                            device.rdram.mem[phys..phys + 4].try_into().unwrap(),
+                        );
+                        device.cpu.gpr[rt] = w as u64;
+                    }
+                    return false;
+                }
+                MEM_LD => {
+                    if rt != 0 {
+                        let hi = u32::from_ne_bytes(
+                            device.rdram.mem[phys..phys + 4].try_into().unwrap(),
+                        ) as u64;
+                        let lo = u32::from_ne_bytes(
+                            device.rdram.mem[phys + 4..phys + 8].try_into().unwrap(),
+                        ) as u64;
+                        device.cpu.gpr[rt] = (hi << 32) | lo;
+                    }
+                    return false;
+                }
+                MEM_LWC1 => {
+                    let w =
+                        u32::from_ne_bytes(device.rdram.mem[phys..phys + 4].try_into().unwrap());
+                    device::cop1::set_fpr_word(device, rt as u32, w);
+                    return false;
+                }
+                MEM_LDC1 => {
+                    let hi =
+                        u32::from_ne_bytes(device.rdram.mem[phys..phys + 4].try_into().unwrap())
+                            as u64;
+                    let lo = u32::from_ne_bytes(
+                        device.rdram.mem[phys + 4..phys + 8].try_into().unwrap(),
+                    ) as u64;
+                    device::cop1::set_fpr_dword(device, rt as u32, (hi << 32) | lo);
+                    return false;
+                }
+                MEM_SB | MEM_SH | MEM_SW | MEM_SD | MEM_SWC1 | MEM_SDC1 => {
+                    let page_idx = phys >> 12;
+                    if device.jit.cpu_tracking.code_page_flags[page_idx] == 0 {
+                        device.jit.cpu_tracking.rdram_dirty[page_idx] = 1;
+                        match kind {
+                            MEM_SB => {
+                                device.rdram.mem[phys ^ (BYTE_XOR as usize)] =
+                                    device.cpu.gpr[rt] as u8;
+                            }
+                            MEM_SH => {
+                                let off = phys ^ (HALF_XOR as usize);
+                                device.rdram.mem[off..off + 2]
+                                    .copy_from_slice(&(device.cpu.gpr[rt] as u16).to_ne_bytes());
+                            }
+                            MEM_SW => {
+                                device.rdram.mem[phys..phys + 4]
+                                    .copy_from_slice(&(device.cpu.gpr[rt] as u32).to_ne_bytes());
+                            }
+                            MEM_SWC1 => {
+                                let w = device::cop1::get_fpr_word(device, rt as u32);
+                                device.rdram.mem[phys..phys + 4].copy_from_slice(&w.to_ne_bytes());
+                            }
+                            MEM_SD | MEM_SDC1 => {
+                                let v = if kind == MEM_SDC1 {
+                                    device::cop1::get_fpr_dword(device, rt as u32)
+                                } else {
+                                    device.cpu.gpr[rt]
+                                };
+                                device.rdram.mem[phys..phys + 4]
+                                    .copy_from_slice(&((v >> 32) as u32).to_ne_bytes());
+                                device.rdram.mem[phys + 4..phys + 8]
+                                    .copy_from_slice(&(v as u32).to_ne_bytes());
+                            }
+                            _ => unreachable!(),
+                        }
+                        return false;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // Slow path: non-KSEG0 / unaligned / OOB / SMC-flagged code page
+        let meta = (kind as u32) | ((ds_tag as u32) << 8);
+        let exited = cpu_helper_mem_slow(
+            device as *mut device::Device,
+            ctx as *mut CpuJitCtx,
+            op,
+            meta,
+            instr_pc,
+            ds_target,
+            after_pc.unwrap_or(0),
+        );
+        return exited != 0;
+    }
+
+    match major {
+        // COP0 (MFC0 / MTC0)
+        16 => match rs {
+            0 => {
+                if rt != 0 {
+                    if rd == device::cop0::COP0_COUNT_REG {
+                        device.cpu.gpr[rt] = ((ctx.cycles >> 1) as u32 as i32) as i64 as u64;
+                        return false;
+                    } else if rd != 1 && !matches!(rd, 7 | 21 | 22 | 23 | 24 | 25 | 31) {
+                        device.cpu.gpr[rt] = (device.cpu.cop0.regs[rd] as i32) as i64 as u64;
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            4 if rd == device::cop0::COP0_STATUS_REG => {
+                let val = device.cpu.gpr[rt];
+                let old_status = device.cpu.cop0.regs[device::cop0::COP0_STATUS_REG];
+                let new_status =
+                    (old_status & !COP0_STATUS_WRITE_MASK) | (val & COP0_STATUS_WRITE_MASK);
+                let fpu_same = ((old_status ^ new_status)
+                    & (device::cop0::COP0_STATUS_CU1 | device::cop0::COP0_STATUS_FR))
+                    == 0;
+                let ie_bits = new_status
+                    & (device::cop0::COP0_STATUS_IE
+                        | device::cop0::COP0_STATUS_EXL
+                        | device::cop0::COP0_STATUS_ERL);
+                let ie_blocked = ie_bits != device::cop0::COP0_STATUS_IE;
+                let no_mi = (device.mi.regs[device::mi::MI_INTR_REG]
+                    & device.mi.regs[device::mi::MI_INTR_MASK_REG])
+                    == 0;
+                let no_ip = (new_status
+                    & device.cpu.cop0.regs[device::cop0::COP0_CAUSE_REG]
+                    & device::cop0::COP0_CAUSE_IP_MASK)
+                    == 0;
+                if fpu_same && (ie_blocked || (no_mi && no_ip)) {
+                    device.cpu.cop0.reg_latch = val;
+                    device.cpu.cop0.regs[device::cop0::COP0_STATUS_REG] = new_status;
+                    return false;
+                }
+                let exited = cpu_helper_mtc0(
+                    device as *mut device::Device,
+                    ctx as *mut CpuJitCtx,
+                    op,
+                    instr_pc,
+                    after_pc.unwrap_or(instr_pc.wrapping_add(4)),
+                );
+                return exited != 0;
+            }
+            _ => {}
+        },
+        // COP1
+        17 => {
+            if (device.cpu.cop0.regs[device::cop0::COP0_STATUS_REG] & device::cop0::COP0_STATUS_CU1)
+                == 0
+            {
+                ctx.pc = instr_pc;
+                ctx.exit_reason = EXIT_INTERP_STEP;
+                return true;
+            }
+            if op_is_pure_inline(op) {
+                device::cpu::decode_opcode(device, op)(device, op);
+                device.cpu.gpr[0] = 0;
+                return false;
+            }
+        }
+        // CACHE (DCache ops on KSEG0/KSEG1 are guaranteed no-ops in direct-RDRAM mode)
+        47 => {
+            let imm = op as u16 as i16 as i64 as u64;
+            let virt = device.cpu.gpr[rs].wrapping_add(imm);
+            if (virt & 0xFFFF_FFFF_C000_0000) == 0xFFFF_FFFF_8000_0000 {
+                return false;
+            }
+            ctx.pc = instr_pc;
+            ctx.exit_reason = EXIT_INTERP_STEP;
+            return true;
+        }
+        // MULT / MULTU / DIV / DIVU / DMULT / DMULTU / DDIV / DDIVU: exact VR4300 hi/lo, 0 extra cycles
+        0 if matches!(op & 0x3F, 24..=31) => {
+            let saved_count = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
+            device::cpu::decode_opcode(device, op)(device, op);
+            device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = saved_count;
+            return false;
+        }
+        _ if op_is_pure_inline(op) => {
+            device::cpu::decode_opcode(device, op)(device, op);
+            device.cpu.gpr[0] = 0;
+            return false;
+        }
+        _ => {}
+    }
+
+    // Fallback helper (exact match to `emit_exec_helper`: ADDI/ADD/SUB overflow, LWL/LWR/SWL/SWR, etc.)
+    let status = cpu_helper_exec_op(
+        device as *mut device::Device,
+        ctx as *mut CpuJitCtx,
+        op,
+        instr_pc,
+        ds_tag,
+        ds_target,
+    );
+    if status == 1 {
+        return true;
+    }
+    if status != 0 {
+        ctx.cycles = ctx.cycles.wrapping_add(step_cycles);
+        ctx.pc = after_pc.unwrap_or(ds_target);
+        ctx.exit_reason = if ctx.cycles > ctx.next_event {
+            EXIT_EVENT
+        } else {
+            EXIT_CONTINUE
+        };
+        return true;
+    }
+    false
+}
+
+/// Execute one cold KSEG0 basic block with exact JIT block-boundary and cycle semantics.
+#[inline(never)]
+fn step_cpu_cold_block(device: &mut device::Device, ctx: &mut CpuJitCtx, count_per_op: u32) {
+    let step_cycles = count_per_op as u64;
+    let mut pc = ctx.pc;
+    let page_base = pc & !0xFFF;
+    let mut insn_count = 0usize;
+    ctx.exit_reason = EXIT_CONTINUE;
+    device.cpu.gpr[0] = 0;
+
+    loop {
+        if (pc & !0xFFF) != page_base || insn_count >= MAX_BLOCK_INSNS {
+            ctx.pc = pc;
+            ctx.exit_reason = EXIT_CONTINUE;
+            return;
+        }
+
+        let op = read_rdram_word(&device.rdram.mem, pc & 0x1FFF_FFFF);
+        if is_block_exit_to_interp(op) {
+            ctx.pc = pc;
+            ctx.exit_reason = EXIT_INTERP_STEP;
+            return;
+        }
+
+        if is_branch_or_jump(op) {
+            let ds_pc = pc.wrapping_add(4);
+            if (ds_pc & !0xFFF) != page_base {
+                ctx.pc = pc;
+                ctx.exit_reason = EXIT_INTERP_STEP;
+                return;
+            }
+            let ds_op = read_rdram_word(&device.rdram.mem, ds_pc & 0x1FFF_FFFF);
+            if is_unsafe_delay_slot(ds_op) {
+                ctx.pc = pc;
+                ctx.exit_reason = EXIT_INTERP_STEP;
+                return;
+            }
+
+            let major = op >> 26;
+            if major == 17
+                && (device.cpu.cop0.regs[device::cop0::COP0_STATUS_REG]
+                    & device::cop0::COP0_STATUS_CU1)
+                    == 0
+            {
+                ctx.pc = pc;
+                ctx.exit_reason = EXIT_INTERP_STEP;
+                return;
+            }
+
+            let rs = ((op >> 21) & 0x1F) as usize;
+            let rt = ((op >> 16) & 0x1F) as usize;
+            let rd = ((op >> 11) & 0x1F) as usize;
+            let fall_pc = pc.wrapping_add(8);
+
+            let is_idle = ds_op == 0
+                && match major {
+                    2 | 3 => branch_target_u64(pc, op) == Some(pc),
+                    1 | 4 | 5 | 6 | 7 | 20 | 21 | 22 | 23 | 17 => (op as u16 as i16) == -1,
+                    _ => false,
+                };
+
+            let (taken, target, link_reg, is_indirect) = match major {
+                0 => match op & 0x3F {
+                    8 => (true, device.cpu.gpr[rs], None, true),
+                    9 => (
+                        true,
+                        device.cpu.gpr[rs],
+                        if rd != 0 { Some(rd) } else { None },
+                        true,
+                    ),
+                    _ => unreachable!(),
+                },
+                2 => (true, branch_target_u64(pc, op).unwrap(), None, false),
+                3 => (true, branch_target_u64(pc, op).unwrap(), Some(31), false),
+                1 => {
+                    let a = device.cpu.gpr[rs] as i64;
+                    let cond = match rt {
+                        0 | 2 | 16 | 18 => a < 0,
+                        1 | 3 | 17 | 19 => a >= 0,
+                        _ => unreachable!(),
+                    };
+                    let link = if matches!(rt, 16..=19) {
+                        Some(31)
+                    } else {
+                        None
+                    };
+                    (cond, branch_target_u64(pc, op).unwrap(), link, false)
+                }
+                4 | 20 => (
+                    rs == rt || device.cpu.gpr[rs] == device.cpu.gpr[rt],
+                    branch_target_u64(pc, op).unwrap(),
+                    None,
+                    false,
+                ),
+                5 | 21 => (
+                    device.cpu.gpr[rs] != device.cpu.gpr[rt],
+                    branch_target_u64(pc, op).unwrap(),
+                    None,
+                    false,
+                ),
+                6 | 22 => (
+                    (device.cpu.gpr[rs] as i64) <= 0,
+                    branch_target_u64(pc, op).unwrap(),
+                    None,
+                    false,
+                ),
+                7 | 23 => (
+                    (device.cpu.gpr[rs] as i64) > 0,
+                    branch_target_u64(pc, op).unwrap(),
+                    None,
+                    false,
+                ),
+                17 => {
+                    let cmp = (device.cpu.cop1.fcr31 & device::cop1::FCR31_CMP_BIT) != 0;
+                    let cond = if (rt & 1) != 0 { cmp } else { !cmp };
+                    (cond, branch_target_u64(pc, op).unwrap(), None, false)
+                }
+                _ => unreachable!(),
+            };
+
+            if is_indirect && (target & 3) != 0 {
+                ctx.pc = pc;
+                ctx.exit_reason = EXIT_INTERP_STEP;
+                return;
+            }
+
+            if let Some(lr) = link_reg {
+                device.cpu.gpr[lr] = fall_pc;
+            }
+            ctx.cycles = ctx.cycles.wrapping_add(step_cycles);
+
+            if is_branch_likely(op) && !taken {
+                ctx.pc = fall_pc;
+                ctx.exit_reason = EXIT_CONTINUE;
+                return;
+            }
+
+            if !is_branch_likely(op) && is_idle && taken {
+                ctx.cycles = ctx.next_event.wrapping_add(1);
+                ctx.pc = target;
+                ctx.exit_reason = EXIT_EVENT;
+                return;
+            }
+
+            let (ds_tag, ds_after) = if taken {
+                (DS_TAKEN, if is_indirect { None } else { Some(target) })
+            } else {
+                (DS_NOT_TAKEN, Some(fall_pc))
+            };
+            if exec_cold_jit_op(
+                device,
+                ctx,
+                ds_op,
+                ds_pc,
+                ds_tag,
+                target,
+                ds_after,
+                step_cycles,
+            ) {
+                return;
+            }
+            ctx.cycles = ctx.cycles.wrapping_add(step_cycles);
+            ctx.pc = if taken { target } else { fall_pc };
+            ctx.exit_reason = EXIT_CONTINUE;
+            return;
+        }
+
+        let next_pc = pc.wrapping_add(4);
+        if exec_cold_jit_op(device, ctx, op, pc, DS_NONE, 0, Some(next_pc), step_cycles) {
+            return;
+        }
+        ctx.cycles = ctx.cycles.wrapping_add(step_cycles);
+        insn_count += 1;
+        pc = next_pc;
+    }
+}
+
 // ============================================================================
 // Main CPU JIT execution loop & differential verifier
 // ============================================================================
@@ -1341,54 +1831,41 @@ pub fn run(device: &mut device::Device) {
             let fr_mode = (device.cpu.cop0.regs[device::cop0::COP0_STATUS_REG]
                 & device::cop0::COP0_STATUS_FR)
                 != 0;
-            let force_compile = device.rollback.is_some() || device.netplay.is_some();
             let allow_tier1_promote = !crate::rollback::is_resimulating(device);
             let func = jit.lookup_or_compile(
                 &device.rdram.mem,
                 &mut device.jit.cpu_tracking,
                 pc,
                 fr_mode,
-                force_compile,
+                false,
                 allow_tier1_promote,
                 allow_tail,
             );
             if func == 0 {
-                // Cold block (< COMPILE_THRESHOLD hits): interpret up to next branch target
-                device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] = ctx.cycles;
-                device.cpu.pc = ctx.pc;
-                let mut steps = 0u32;
-                while device.cpu.running && steps < 64 {
-                    let prev_pc = device.cpu.pc;
-                    step_cpu_interpreter_one(device);
-                    steps += 1;
-                    if device.cpu.branch_state.state == device::cpu::State::Step
-                        && device.cpu.pc != prev_pc.wrapping_add(4)
-                    {
-                        break;
-                    }
+                // Cold block (< COMPILE_THRESHOLD hits or per-frame Tier-0 budget reached):
+                // interpret 1 basic block with exact JIT cycle/RDRAM semantics so rollback
+                // and netplay stay 100% bit-identical without synchronous compile stalls.
+                step_cpu_cold_block(device, &mut ctx, jit.count_per_op);
+            } else {
+                unsafe {
+                    trampoline(
+                        device as *mut device::Device,
+                        &mut ctx as *mut CpuJitCtx,
+                        rdram_ptr,
+                        ctx.cycles,
+                        ctx.next_event,
+                        jit.l1.as_ptr(),
+                        func,
+                    );
                 }
-                while device.cpu.running
-                    && device.cpu.branch_state.state != device::cpu::State::Step
-                {
-                    step_cpu_interpreter_one(device);
-                }
-                ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
-                ctx.next_event = device.cpu.next_event_count;
-                ctx.pc = device.cpu.pc;
-                continue;
             }
+        }
 
-            unsafe {
-                trampoline(
-                    device as *mut device::Device,
-                    &mut ctx as *mut CpuJitCtx,
-                    rdram_ptr,
-                    ctx.cycles,
-                    ctx.next_event,
-                    jit.l1.as_ptr(),
-                    func,
-                );
-            }
+        if ctx.exit_reason == EXIT_COLD_BLOCK {
+            // Compiled block's COP1 CU1/FR prologue guard failed: execute the block with exact
+            // JIT cycle/RDRAM semantics (`step_cpu_cold_block`) so non-COP1 prefix ops do not
+            // incur interpreter DCache cycles before reaching the COP1 op.
+            step_cpu_cold_block(device, &mut ctx, jit.count_per_op);
         }
 
         match ctx.exit_reason {

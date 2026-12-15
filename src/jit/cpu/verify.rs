@@ -4,8 +4,8 @@ use super::helpers::{
     discover_block_or_loop, flush_and_invalidate_dcache, is_branch_or_jump, read_rdram_word,
 };
 use super::{
-    CpuJit, CpuJitCtx, EXIT_CONTINUE, EXIT_EVENT, EXIT_EXCEPTION, EXIT_INTERP_STEP,
-    MAX_BLOCK_INSNS, step_cpu_interpreter_one,
+    CpuJit, CpuJitCtx, EXIT_COLD_BLOCK, EXIT_CONTINUE, EXIT_EVENT, EXIT_EXCEPTION,
+    EXIT_INTERP_STEP, MAX_BLOCK_INSNS, step_cpu_interpreter_one,
 };
 use crate::device;
 
@@ -245,7 +245,7 @@ pub(super) fn run_verified(device: &mut device::Device) {
                     device::events::trigger_event(device);
                 }
             }
-            EXIT_INTERP_STEP => {
+            EXIT_INTERP_STEP | EXIT_COLD_BLOCK => {
                 step_cpu_interpreter_one(device);
                 while device.cpu.running
                     && device.cpu.branch_state.state != device::cpu::State::Step

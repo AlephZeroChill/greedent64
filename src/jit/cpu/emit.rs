@@ -147,29 +147,26 @@ impl CpuHelpers {
         fb.ins().return_(&[]);
     }
 
-    /// Jump to an internal loop block (checking `cycles <= next_event` on backward edges!)
+    /// Jump to an internal block (checking `cycles <= next_event` at every branch boundary so
+    /// compiled multi-block functions have bit-identical event timing to single-block cold execution)
     /// or tail-call chain via `L1` for external targets.
     pub(super) fn emit_jump_or_chain(
         &self,
         fb: &mut FunctionBuilder,
         regs: &mut GprCache,
         pc_blocks: &FxHashMap<u64, cranelift_codegen::ir::Block>,
-        cur_pc: u64,
+        _cur_pc: u64,
         target: u64,
     ) {
         regs.flush_and_reset(fb, self);
         if let Some(&blk) = pc_blocks.get(&target) {
-            if target <= cur_pc {
-                let c = fb.use_var(self.v_cycles);
-                let ne = fb.use_var(self.v_next_event);
-                let over = fb.ins().icmp(IntCC::UnsignedGreaterThan, c, ne);
-                let exit_blk = fb.create_block();
-                fb.ins().brif(over, exit_blk, &[], blk, &[]);
-                fb.switch_to_block(exit_blk);
-                self.emit_return_imm(fb, target, EXIT_EVENT);
-            } else {
-                fb.ins().jump(blk, &[]);
-            }
+            let c = fb.use_var(self.v_cycles);
+            let ne = fb.use_var(self.v_next_event);
+            let over = fb.ins().icmp(IntCC::UnsignedGreaterThan, c, ne);
+            let exit_blk = fb.create_block();
+            fb.ins().brif(over, exit_blk, &[], blk, &[]);
+            fb.switch_to_block(exit_blk);
+            self.emit_return_imm(fb, target, EXIT_EVENT);
         } else {
             self.emit_chain_imm(fb, regs, target);
         }
