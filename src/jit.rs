@@ -21,6 +21,9 @@ pub struct JitState {
     pub(crate) rsp_dirty: bool,
     pub(crate) rsp: Option<Box<rsp::RspJit>>,
     pub(crate) cpu_code_pages: [u64; CPU_JIT_PAGE_WORDS],
+    /// Flat 1-byte-per-page flag (2 KiB inline in JitState, always hot in L1d) so direct-RDRAM
+    /// JIT stores detect writes to compiled code pages in 2 instructions with zero pointer chasing.
+    pub(crate) cpu_code_page_flags: [u8; CPU_JIT_PAGES],
     /// Per-page 4-byte-word compiled instruction bitmap (1024 words per 4 KiB page -> [u64; 16])
     /// so data writes in mixed code+data pages or cache lines never thrash compiled code.
     pub(crate) cpu_code_words: Box<[[u64; 16]; CPU_JIT_PAGES]>,
@@ -41,6 +44,7 @@ impl Clone for JitState {
             rsp_dirty: true,
             rsp: None,
             cpu_code_pages: [0; CPU_JIT_PAGE_WORDS],
+            cpu_code_page_flags: [0; CPU_JIT_PAGES],
             cpu_code_words: Box::new([[0; 16]; CPU_JIT_PAGES]),
             cpu_dirty_pages: [0; CPU_JIT_PAGE_WORDS],
             cpu_any_dirty: false,
@@ -66,6 +70,7 @@ impl Default for JitState {
             rsp_dirty: true,
             rsp: None,
             cpu_code_pages: [0; CPU_JIT_PAGE_WORDS],
+            cpu_code_page_flags: [0; CPU_JIT_PAGES],
             cpu_code_words: Box::new([[0; 16]; CPU_JIT_PAGES]),
             cpu_dirty_pages: [0; CPU_JIT_PAGE_WORDS],
             cpu_any_dirty: false,
