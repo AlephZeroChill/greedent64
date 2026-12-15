@@ -414,6 +414,7 @@ impl CpuCompiler {
                 off_fgr: offset_of!(device::Device, cpu.cop1.fgr) as i32,
                 off_fcr31: offset_of!(device::Device, cpu.cop1.fcr31) as i32,
                 off_code_flags: offset_of!(device::Device, jit.cpu_tracking.code_page_flags) as i32,
+                off_rdram_dirty: offset_of!(device::Device, jit.cpu_tracking.rdram_dirty) as i32,
                 off_jit_dirty: offset_of!(device::Device, jit.cpu_tracking.any_dirty) as i32,
                 off_ctx_cycles: offset_of!(CpuJitCtx, cycles) as i32,
                 off_ctx_next_event: offset_of!(CpuJitCtx, next_event) as i32,
@@ -1189,12 +1190,13 @@ pub fn run(device: &mut device::Device) {
             let fr_mode = (device.cpu.cop0.regs[device::cop0::COP0_STATUS_REG]
                 & device::cop0::COP0_STATUS_FR)
                 != 0;
+            let force_compile = device.rollback.is_some() || device.netplay.is_some();
             let func = jit.lookup_or_compile(
                 &device.rdram.mem,
                 &mut device.jit.cpu_tracking,
                 pc,
                 fr_mode,
-                false,
+                force_compile,
                 allow_tail,
             );
             if func == 0 {

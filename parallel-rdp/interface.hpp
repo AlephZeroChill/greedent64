@@ -69,7 +69,26 @@ size_t rdp_state_size();
 void rdp_save_state(uint8_t *state);
 void rdp_load_state(GFX_INFO _gfx_info, const uint8_t *state,
                     size_t state_size);
+typedef struct {
+  int32_t scissor_xh, scissor_yh, scissor_xl, scissor_yl;
+  int32_t scissor_x_last, scissor_y_last;
+  uint32_t scissor_field;
+  uint32_t scissor_keep_odd;
+  uint32_t cycle_type;
+  uint32_t depthbuffer_address;
+  uint32_t framebuffer_address;
+  uint32_t framebuffer_pixel_size;
+  uint32_t framebuffer_width;
+  uint32_t texture_pixel_size;
+  uint64_t busy_until;
+  bool depth_compare;
+  bool depth_update;
+} RdpTimingState;
+
 void rdp_set_fps(uint32_t fps, uint32_t vis);
+void rdp_set_resimulating(bool resim);
+void rdp_save_timing_state(RdpTimingState *out);
+void rdp_load_timing_state(const RdpTimingState *in);
 
 JoystickEvent get_joystick_event();
 

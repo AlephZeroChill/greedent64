@@ -33,6 +33,9 @@ pub(crate) struct CpuTracking {
     pub(crate) code_pages: [u64; CPU_JIT_PAGE_WORDS],
     /// Flat 1-byte-per-page flag (2 KiB inline) for fast SMC store guards.
     pub(crate) code_page_flags: [u8; CPU_JIT_PAGES],
+    /// Flat 1-byte-per-page dirty bitmap (2 KiB inline) set by JIT fast stores & DMAs
+    /// so rollback snapshots diff only pages written since the previous frame.
+    pub(crate) rdram_dirty: [u8; CPU_JIT_PAGES],
     /// Per-page 4-byte-word compiled instruction bitmap (`1024` words/page -> `[u64; 16]`)
     /// so data writes in mixed code+data pages never thrash compiled code.
     pub(crate) code_words: Box<[[u64; 16]; CPU_JIT_PAGES]>,
@@ -47,6 +50,7 @@ impl CpuTracking {
         Self {
             code_pages: [0; CPU_JIT_PAGE_WORDS],
             code_page_flags: [0; CPU_JIT_PAGES],
+            rdram_dirty: [1; CPU_JIT_PAGES],
             code_words: Box::new([[0; 16]; CPU_JIT_PAGES]),
             dirty_pages: [0; CPU_JIT_PAGE_WORDS],
             any_dirty: false,
@@ -115,11 +119,13 @@ impl JitState {
         }
     }
 
-    /// Invalidate compiled CPU code if the specific 4-byte word at `phys_addr` is compiled code.
+    /// Invalidate compiled CPU code if the specific 4-byte word at `phys_addr` is compiled code,
+    /// and mark the containing 4 KiB RDRAM page dirty for rollback delta tracking.
     #[inline(always)]
     pub fn invalidate_cpu_word(&mut self, phys_addr: u64) {
         let page = (phys_addr >> 12) as usize;
         if page < CPU_JIT_PAGES {
+            self.cpu_tracking.rdram_dirty[page] = 1;
             let word = page >> 6;
             let bit = 1u64 << (page & 63);
             if (self.cpu_tracking.code_pages[word] & bit) != 0 {
@@ -164,6 +170,7 @@ impl JitState {
         let end_page = (end_addr >> 12) as usize;
         let last = end_page.min(CPU_JIT_PAGES - 1);
         for page in start_page..=last {
+            self.cpu_tracking.rdram_dirty[page] = 1;
             let word = page >> 6;
             let bit = 1u64 << (page & 63);
             if (self.cpu_tracking.code_pages[word] & bit) == 0 {

@@ -5,6 +5,7 @@ mod device;
 mod jit;
 mod netplay;
 mod retroachievements;
+pub mod rollback;
 mod savestates;
 mod ui;
 use clap::Parser;

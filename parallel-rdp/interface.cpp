@@ -114,6 +114,7 @@ static SDL_WSIPlatform *wsi_platform;
 static WSI *wsi;
 
 static RDP_DEVICE rdp_device;
+static bool g_resimulating = false;
 static bool crop_letterbox;
 static CALL_BACK callback;
 static GFX_INFO gfx_info;
@@ -554,6 +555,7 @@ bool rdp_init(void *_window, GFX_INFO _gfx_info, const void *font,
               size_t font_size, uint32_t save_state_slot,
               bool enable_speedlimiter) {
   memset(&rdp_device, 0, sizeof(RDP_DEVICE));
+  g_resimulating = false;
   memset(&callback, 0, sizeof(CALL_BACK));
 
   window = (SDL_Window *)_window;
@@ -913,6 +915,8 @@ CALL_BACK rdp_check_callback() {
 }
 
 void rdp_check_rdram(uint32_t address, uint32_t length, bool write) {
+  if (g_resimulating)
+    return;
   uint64_t completed = processor->get_completed_timeline();
   // fast path: everything the RDP has touched is already done
   if (rdram_tracker.max_stamp() <= completed)
@@ -1086,6 +1090,52 @@ static uint64_t rdp_triangle_pixels(const uint32_t *cmd) {
   return uint64_t(width) * rdp_scissor_rows(top, bottom) / 2;
 }
 
+void rdp_set_resimulating(bool resim) { g_resimulating = resim; }
+
+void rdp_save_timing_state(RdpTimingState *out) {
+  out->scissor_xh = rdp_device.scissor_xh;
+  out->scissor_yh = rdp_device.scissor_yh;
+  out->scissor_xl = rdp_device.scissor_xl;
+  out->scissor_yl = rdp_device.scissor_yl;
+  out->scissor_x_last = rdp_device.scissor_x_last;
+  out->scissor_y_last = rdp_device.scissor_y_last;
+  out->scissor_field = rdp_device.scissor_field;
+  out->scissor_keep_odd = rdp_device.scissor_keep_odd;
+  out->cycle_type = rdp_device.cycle_type;
+  out->depthbuffer_address = rdp_device.frame_buffer_info.depthbuffer_address;
+  out->framebuffer_address = rdp_device.frame_buffer_info.framebuffer_address;
+  out->framebuffer_pixel_size =
+      rdp_device.frame_buffer_info.framebuffer_pixel_size;
+  out->framebuffer_width = rdp_device.frame_buffer_info.framebuffer_width;
+  out->texture_pixel_size = rdp_device.frame_buffer_info.texture_pixel_size;
+  out->busy_until = rdp_device.busy_until;
+  out->depth_compare = rdp_device.frame_buffer_info.depth_compare;
+  out->depth_update = rdp_device.frame_buffer_info.depth_update;
+}
+
+void rdp_load_timing_state(const RdpTimingState *in) {
+  rdp_device.cmd_cur = 0;
+  rdp_device.cmd_ptr = 0;
+  rdp_device.scissor_xh = in->scissor_xh;
+  rdp_device.scissor_yh = in->scissor_yh;
+  rdp_device.scissor_xl = in->scissor_xl;
+  rdp_device.scissor_yl = in->scissor_yl;
+  rdp_device.scissor_x_last = in->scissor_x_last;
+  rdp_device.scissor_y_last = in->scissor_y_last;
+  rdp_device.scissor_field = in->scissor_field;
+  rdp_device.scissor_keep_odd = in->scissor_keep_odd;
+  rdp_device.cycle_type = in->cycle_type;
+  rdp_device.frame_buffer_info.depthbuffer_address = in->depthbuffer_address;
+  rdp_device.frame_buffer_info.framebuffer_address = in->framebuffer_address;
+  rdp_device.frame_buffer_info.framebuffer_pixel_size =
+      in->framebuffer_pixel_size;
+  rdp_device.frame_buffer_info.framebuffer_width = in->framebuffer_width;
+  rdp_device.frame_buffer_info.texture_pixel_size = in->texture_pixel_size;
+  rdp_device.busy_until = in->busy_until;
+  rdp_device.frame_buffer_info.depth_compare = in->depth_compare;
+  rdp_device.frame_buffer_info.depth_update = in->depth_update;
+}
+
 // keep busy_until relative to COUNT when the CPU rewrites COUNT
 void rdp_translate_busy_until(uint64_t old_count, uint64_t new_count) {
   uint64_t remaining =
@@ -1150,9 +1200,19 @@ uint64_t rdp_process_commands(uint64_t now) {
       return interrupt_timer;
     }
 
-    if (command >= 8)
-      processor->enqueue_command(cmd_length * 2,
-                                 &rdp_device.cmd_data[2 * rdp_device.cmd_cur]);
+    if (command >= 8) {
+      // During rollback resimulation skip rasterization, texture loads, and GPU
+      // syncs while keeping lightweight state-setting commands and exact timing.
+      bool skip_gpu =
+          g_resimulating &&
+          (command <= 0x0F || command == 0x24 || command == 0x25 ||
+           (command >= 0x26 && command <= 0x29) || command == 0x30 ||
+           command == 0x33 || command == 0x34 || command == 0x36);
+      if (!skip_gpu) {
+        processor->enqueue_command(cmd_length * 2,
+                                   &rdp_device.cmd_data[2 * rdp_device.cmd_cur]);
+      }
+    }
 
     if (command >= 0x26 && command <= 0x29) { // Sync{Load,Pipe,Tile,Full}
       rdp_add_busy(RDP_SYNC_CLOCKS);
@@ -1197,21 +1257,25 @@ uint64_t rdp_process_commands(uint64_t now) {
     case RDP::Op::ShadeZBufferTriangle:
     case RDP::Op::ShadeTextureTriangle:
     case RDP::Op::ShadeTextureZBufferTriangle: {
-      // s11.2 Y range, rows [yh, yl); X is only bounded by the scissor
-      int32_t yl = sign_extend_14(w1), yh = sign_extend_14(w2);
-      mark_primitive(0, INT32_MAX, yh >> 2, (yl - 1) >> 2);
+      if (!g_resimulating) {
+        // s11.2 Y range, rows [yh, yl); X is only bounded by the scissor
+        int32_t yl = sign_extend_14(w1), yh = sign_extend_14(w2);
+        mark_primitive(0, INT32_MAX, yh >> 2, (yl - 1) >> 2);
+      }
     } break;
     case RDP::Op::TextureRectangle:
     case RDP::Op::TextureRectangleFlip:
     case RDP::Op::FillRectangle: {
-      // 10.2 coordinates; copy/fill modes include the last row and column
-      int32_t xl = (w1 >> 12) & 0xFFF, yl = w1 & 0xFFF;
-      int32_t xh = (w2 >> 12) & 0xFFF, yh = w2 & 0xFFF;
-      bool copy_fill = rdp_device.cycle_type >= 2;
-      if (copy_fill)
-        yl |= 3;
-      mark_primitive(xh >> 2, copy_fill ? xl >> 2 : (xl - 1) >> 2, yh >> 2,
-                     (yl - 1) >> 2);
+      if (!g_resimulating) {
+        // 10.2 coordinates; copy/fill modes include the last row and column
+        int32_t xl = (w1 >> 12) & 0xFFF, yl = w1 & 0xFFF;
+        int32_t xh = (w2 >> 12) & 0xFFF, yh = w2 & 0xFFF;
+        bool copy_fill = rdp_device.cycle_type >= 2;
+        if (copy_fill)
+          yl |= 3;
+        mark_primitive(xh >> 2, copy_fill ? xl >> 2 : (xl - 1) >> 2, yh >> 2,
+                       (yl - 1) >> 2);
+      }
     } break;
     case RDP::Op::SetColorImage:
       rdp_device.frame_buffer_info.framebuffer_address = (w2 & 0x00FFFFFF);
@@ -1252,7 +1316,8 @@ uint64_t rdp_process_commands(uint64_t now) {
           depth_allowed && (w2 & (1u << 5));
     } break;
     case RDP::Op::SyncFull:
-      processor->signal_timeline();
+      if (!g_resimulating)
+        processor->signal_timeline();
       // SyncFull itself adds RDP_SYNC_CLOCKS, so busy_until > now here
       interrupt_timer = rdp_device.busy_until - now;
       break;

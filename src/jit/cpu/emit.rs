@@ -108,6 +108,7 @@ pub(super) struct CpuHelpers {
     pub(super) off_fgr: i32,
     pub(super) off_fcr31: i32,
     pub(super) off_code_flags: i32,
+    pub(super) off_rdram_dirty: i32,
     pub(super) off_jit_dirty: i32,
     pub(super) off_ctx_cycles: i32,
     pub(super) off_ctx_next_event: i32,
@@ -589,8 +590,10 @@ fn emit_fast_store(
     let merge_blk = fb.create_block();
     fb.ins().brif(is_fast, fast_blk, &[], slow_blk, &[]);
 
-    // --- Fast direct RDRAM store (1-3 native instructions!) ---
+    // --- Fast direct RDRAM store (1-3 native instructions + 1-byte dirty-page mark!) ---
     fb.switch_to_block(fast_blk);
+    let dirty_one = fb.ins().iconst(types::I8, 1);
+    fb.ins().store(trusted, dirty_one, flag_ptr, h.off_rdram_dirty);
     match kind {
         MEM_SW => {
             let v64 = gpr_val.unwrap();

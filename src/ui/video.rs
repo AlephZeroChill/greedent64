@@ -306,6 +306,20 @@ pub fn check_rdram_write(address: u32, length: u32) {
     unsafe { rdp_check_rdram(address, length, true) }
 }
 
+pub fn set_resimulating(resim: bool) {
+    unsafe { rdp_set_resimulating(resim) }
+}
+
+pub fn save_timing_state() -> RdpTimingState {
+    let mut out = unsafe { std::mem::zeroed::<RdpTimingState>() };
+    unsafe { rdp_save_timing_state(&mut out) };
+    out
+}
+
+pub fn load_timing_state(state: &RdpTimingState) {
+    unsafe { rdp_load_timing_state(state) };
+}
+
 pub fn onscreen_message(message: &str, milliseconds: MESSAGE_LENGTH) {
     unsafe {
         let c_message = std::ffi::CString::new(message).unwrap();

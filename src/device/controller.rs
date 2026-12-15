@@ -52,6 +52,8 @@ pub fn process(
         JCMD_CONTROLLER_READ => {
             let input = if let Some(netplay) = &mut device.netplay {
                 netplay.inputs[channel]
+            } else if let Some(rb_in) = crate::rollback::override_input(device, channel) {
+                rb_in
             } else if let Some(playback) = &device.bk2_playback {
                 playback.input(channel)
             } else {

@@ -134,6 +134,9 @@ pub fn write_mem_repeat(device: &mut device::Device, address: u64, value: u32, m
     let masked_address = address as usize & RDRAM_MASK;
 
     ui::video::check_rdram_write(masked_address as u32, length.next_multiple_of(4) as u32);
+    device
+        .jit
+        .invalidate_cpu_range(masked_address as u32, length.next_multiple_of(4) as u32);
 
     for offset in (0..length).step_by(4) {
         let remaining = length - offset;

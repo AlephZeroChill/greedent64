@@ -286,6 +286,8 @@ pub struct Device {
     pub cheats: cheats::Cheats,
     #[serde(skip)]
     pub jit: crate::jit::JitState,
+    #[serde(skip)]
+    pub rollback: Option<Box<crate::rollback::RollbackEngine>>,
 }
 
 pub fn zero_m128i() -> __m128i {
@@ -574,6 +576,11 @@ impl Device {
                 enabled: false,
             },
             jit: crate::jit::JitState::default(),
+            rollback: if with_ui {
+                crate::rollback::RollbackEngine::from_env()
+            } else {
+                None
+            },
         })
     }
 }

@@ -169,7 +169,11 @@ pub fn write_regs(device: &mut device::Device, address: u64, value: u32, mask: u
         VI_V_INTR_REG if changed & VI_V_MASK != 0 => {
             reprogram_vertical_interrupt(device, now);
         }
-        VI_ORIGIN_REG if changed != 0 && !netplay::in_rollback(device.netplay.as_ref()) => {
+        VI_ORIGIN_REG
+            if changed != 0
+                && !netplay::in_rollback(device.netplay.as_ref())
+                && !crate::rollback::is_resimulating(device) =>
+        {
             let _ = device.ui.video.fps_tx.as_ref().unwrap().send(true);
         }
         _ => {}
@@ -178,7 +182,8 @@ pub fn write_regs(device: &mut device::Device, address: u64, value: u32, mask: u
 }
 
 pub fn update_screen(device: &mut device::Device) {
-    let in_rollback = netplay::in_rollback(device.netplay.as_ref());
+    let in_rollback =
+        netplay::in_rollback(device.netplay.as_ref()) || crate::rollback::is_resimulating(device);
     if !in_rollback {
         // Weave serrated output in the renderer even if the guest counter is progressive.
         ui::video::set_register(VI_CURRENT_REG as u32, device.vi.scanout_field as u32);
@@ -215,6 +220,8 @@ pub fn update_screen(device: &mut device::Device) {
 
     if device.netplay.is_some() {
         device.netplay.as_mut().unwrap().inputs = netplay::process_requests(device);
+    } else if device.rollback.is_some() {
+        crate::rollback::on_frame_boundary(device);
     } else if paused {
         if retroachievements::get_hardcore() {
             ui::video::onscreen_message(
