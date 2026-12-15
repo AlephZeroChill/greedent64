@@ -1,17 +1,17 @@
-//! Cross-platform Cranelift JIT compilers for Gopher64's VR4300 CPU and RSP.
+//! Cross-platform Cranelift JIT compilers for Greedent64's VR4300 CPU and RSP.
 //!
 //! Targets x86-64 and AArch64 across Windows, macOS, and Linux with deterministic
 //! IEEE-754 floating-point codegen (no implicit FMA contraction).
 //!
-//! Runtime environment toggles:
-//! - `GOPHER64_NO_JIT=1` — disable both CPU and RSP JITs (cycle-exact interpreter).
-//! - `GOPHER64_NO_CPU_JIT=1` — disable only the CPU JIT.
-//! - `GOPHER64_NO_RSP_JIT=1` — disable only the RSP JIT.
-//! - `GOPHER64_NO_TAIL_CHAIN=1` — disable direct/indirect L1 tail-call block chaining.
-//! - `GOPHER64_COUNT_PER_OP=<1..=8>` — override CPU cycles charged per instruction (default `1`).
-//! - `GOPHER64_JIT_STATS=1` — log periodic CPU JIT compile/flush counters to stderr.
-//! - `GOPHER64_VERIFY_CPU_JIT=1` — lockstep differential verifier for the CPU JIT.
-//! - `GOPHER64_VERIFY_RSP_JIT=1` — lockstep differential verifier for the RSP JIT.
+//! Runtime environment toggles (accepts `GREEDENT64_*` or legacy `GOPHER64_*` prefix):
+//! - `GREEDENT64_NO_JIT=1` — disable both CPU and RSP JITs (cycle-exact interpreter).
+//! - `GREEDENT64_NO_CPU_JIT=1` — disable only the CPU JIT.
+//! - `GREEDENT64_NO_RSP_JIT=1` — disable only the RSP JIT.
+//! - `GREEDENT64_NO_TAIL_CHAIN=1` — disable direct/indirect L1 tail-call block chaining.
+//! - `GREEDENT64_COUNT_PER_OP=<1..=8>` — override CPU cycles charged per instruction (default `1`).
+//! - `GREEDENT64_JIT_STATS=1` — log periodic CPU JIT compile/flush counters to stderr.
+//! - `GREEDENT64_VERIFY_CPU_JIT=1` — lockstep differential verifier for the CPU JIT.
+//! - `GREEDENT64_VERIFY_RSP_JIT=1` — lockstep differential verifier for the RSP JIT.
 
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -92,11 +92,15 @@ impl Clone for JitState {
 
 impl Default for JitState {
     fn default() -> Self {
-        let no_jit = std::env::var_os("GOPHER64_NO_JIT").is_some();
-        let rsp_enabled = !no_jit && std::env::var_os("GOPHER64_NO_RSP_JIT").is_none();
-        let cpu_enabled = !no_jit && std::env::var_os("GOPHER64_NO_CPU_JIT").is_none();
-        let verify_rsp = std::env::var_os("GOPHER64_VERIFY_RSP_JIT").is_some();
-        let verify_cpu = std::env::var_os("GOPHER64_VERIFY_CPU_JIT").is_some();
+        let has_flag = |suffix: &str| {
+            std::env::var_os(format!("GREEDENT64_{suffix}")).is_some()
+                || std::env::var_os(format!("GOPHER64_{suffix}")).is_some()
+        };
+        let no_jit = has_flag("NO_JIT");
+        let rsp_enabled = !no_jit && !has_flag("NO_RSP_JIT");
+        let cpu_enabled = !no_jit && !has_flag("NO_CPU_JIT");
+        let verify_rsp = has_flag("VERIFY_RSP_JIT");
+        let verify_cpu = has_flag("VERIFY_CPU_JIT");
         Self {
             rsp_enabled,
             cpu_enabled,

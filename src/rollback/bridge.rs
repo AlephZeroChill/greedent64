@@ -318,7 +318,7 @@ impl BrawlOnlineBridge {
         let quit_clone = Arc::clone(&quit_requested);
 
         let worker = thread::Builder::new()
-            .name("gopher64-brawlonline".to_string())
+            .name("greedent64-brawlonline".to_string())
             .spawn(move || worker_main(st_clone, run_clone, quit_clone))
             .ok();
 
@@ -482,7 +482,7 @@ pub fn compute_content_build_hash(
         let _ = write!(&mut rom_hex, "{b:02x}");
     }
     let material = format!(
-        "gopher64-n64-v1:{rom_hex}:rdram={rdram_size}:oc={}",
+        "greedent64-n64-v1:{rom_hex}:rdram={rdram_size}:oc={}",
         u8::from(overclock)
     );
     let digest = Sha256::digest(material.as_bytes());

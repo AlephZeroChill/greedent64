@@ -219,16 +219,18 @@ struct NetSimConfig {
 
 impl NetSimConfig {
     fn from_env() -> Self {
-        let latency_ms = std::env::var("GOPHER64_NET_SIM_LATENCY_MS")
-            .ok()
+        let get = |suffix: &str| {
+            std::env::var(format!("GREEDENT64_{suffix}"))
+                .or_else(|_| std::env::var(format!("GOPHER64_{suffix}")))
+                .ok()
+        };
+        let latency_ms = get("NET_SIM_LATENCY_MS")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        let jitter_ms = std::env::var("GOPHER64_NET_SIM_JITTER_MS")
-            .ok()
+        let jitter_ms = get("NET_SIM_JITTER_MS")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        let loss_pct = std::env::var("GOPHER64_NET_SIM_LOSS_PCT")
-            .ok()
+        let loss_pct = get("NET_SIM_LOSS_PCT")
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(0)
             .min(50);
@@ -666,16 +668,19 @@ impl RollbackNet {
             p.slot = i;
             p.gekko_handle = -1;
         }
-        let max_rollback = std::env::var("GOPHER64_NET_MAX_ROLLBACK")
+        let max_rollback = std::env::var("GREEDENT64_NET_MAX_ROLLBACK")
+            .or_else(|_| std::env::var("GOPHER64_NET_MAX_ROLLBACK"))
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
             .unwrap_or(8)
             .clamp(1, 12);
-        let subframe_enabled = std::env::var("GOPHER64_NET_SUBFRAME")
+        let subframe_enabled = std::env::var("GREEDENT64_NET_SUBFRAME")
+            .or_else(|_| std::env::var("GOPHER64_NET_SUBFRAME"))
             .or_else(|_| std::env::var("PPR_GPRB_SUGGEST"))
             .map(|v| !v.starts_with('0'))
             .unwrap_or(true);
-        let input_delay = std::env::var("GOPHER64_NET_DELAY")
+        let input_delay = std::env::var("GREEDENT64_NET_DELAY")
+            .or_else(|_| std::env::var("GOPHER64_NET_DELAY"))
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
             .unwrap_or(2)
@@ -1515,7 +1520,7 @@ impl RollbackNet {
 
         self.io_thread = Some(
             thread::Builder::new()
-                .name("gopher64-net-io".to_string())
+                .name("greedent64-net-io".to_string())
                 .spawn(move || {
                     let mut buf = [0u8; 2048];
                     while !stop.load(Ordering::Acquire) {

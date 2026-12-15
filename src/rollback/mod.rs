@@ -1,4 +1,4 @@
-//! BrawlOnline-style whole-machine rollback engine for Gopher64.
+//! BrawlOnline-style whole-machine rollback engine for Greedent64.
 //!
 //! Architecture:
 //! - [`mem::RdramDeltaTracker`]: JIT-assisted inline dirty-page bitmap (`rdram_dirty[2048]`)
@@ -49,8 +49,20 @@ pub struct RollbackLaunchConfig {
     pub mute_audio: bool,
 }
 
+fn env_var(suffix: &str) -> Option<String> {
+    std::env::var(format!("GREEDENT64_{suffix}"))
+        .or_else(|_| std::env::var(format!("GOPHER64_{suffix}")))
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+fn has_env(suffix: &str) -> bool {
+    std::env::var_os(format!("GREEDENT64_{suffix}")).is_some()
+        || std::env::var_os(format!("GOPHER64_{suffix}")).is_some()
+}
+
 impl RollbackLaunchConfig {
-    /// Merge CLI options with standard BrawlOnline / Gopher64 environment variable fallbacks.
+    /// Merge CLI options with standard BrawlOnline / Greedent64 environment variable fallbacks.
     pub fn resolve_with_env(mut self) -> Self {
         if self.machine_session_json.is_none() {
             self.machine_session_json = std::env::var("PPR_MACHINE_SESSION")
@@ -63,30 +75,19 @@ impl RollbackLaunchConfig {
                 .filter(|s| !s.is_empty());
         }
         if self.user_dir.is_none() {
-            self.user_dir = std::env::var("GOPHER64_BRAWLONLINE_USER_DIR")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
+            self.user_dir = env_var("BRAWLONLINE_USER_DIR").map(PathBuf::from);
         }
         if self.online_dir.is_none() {
-            self.online_dir = std::env::var("GOPHER64_BRAWLONLINE_ONLINE_DIR")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
+            self.online_dir = env_var("BRAWLONLINE_ONLINE_DIR").map(PathBuf::from);
         }
         if self.mm_host.is_none() {
-            self.mm_host = std::env::var("GOPHER64_MM_HOST")
-                .ok()
-                .filter(|s| !s.is_empty());
+            self.mm_host = env_var("MM_HOST");
         }
         if self.mm_port.is_none() {
-            self.mm_port = std::env::var("GOPHER64_MM_PORT")
-                .ok()
-                .and_then(|v| v.parse().ok());
+            self.mm_port = env_var("MM_PORT").and_then(|v| v.parse().ok());
         }
         if self.input_delay.is_none() {
-            self.input_delay = std::env::var("GOPHER64_NET_DELAY")
-                .ok()
+            self.input_delay = env_var("NET_DELAY")
                 .and_then(|v| v.parse::<u8>().ok())
                 .map(|d| d.min(9));
         }
@@ -96,7 +97,7 @@ impl RollbackLaunchConfig {
                 .and_then(|v| v.parse().ok());
         }
         if !self.mute_audio {
-            let env_mute = std::env::var_os("GOPHER64_MUTE_AUDIO").is_some();
+            let env_mute = has_env("MUTE_AUDIO");
             let harness_audio = std::env::var("PPR_HARNESS_AUDIO")
                 .map(|v| v == "1")
                 .unwrap_or(false);
@@ -105,8 +106,8 @@ impl RollbackLaunchConfig {
         if self.machine_session_json.is_some()
             || self.mods_room_json.is_some()
             || self.harness_port.is_some()
-            || std::env::var_os("GOPHER64_ROLLBACK").is_some()
-            || std::env::var_os("GOPHER64_ROLLBACK_TEST").is_some()
+            || has_env("ROLLBACK")
+            || has_env("ROLLBACK_TEST")
         {
             self.enabled = true;
         }
@@ -240,17 +241,15 @@ struct LocalSelfTest {
 
 impl LocalSelfTest {
     fn from_env() -> Option<Self> {
-        let depth: i32 = std::env::var("GOPHER64_ROLLBACK_TEST").ok()?.parse().ok()?;
+        let depth: i32 = env_var("ROLLBACK_TEST")?.parse().ok()?;
         if depth <= 0 {
             return None;
         }
-        let interval: i32 = std::env::var("GOPHER64_ROLLBACK_TEST_INTERVAL")
-            .ok()
+        let interval: i32 = env_var("ROLLBACK_TEST_INTERVAL")
             .and_then(|v| v.parse().ok())
             .unwrap_or(30)
             .max(depth + 2);
-        let warmup_frames: i32 = std::env::var("GOPHER64_ROLLBACK_TEST_WARMUP")
-            .ok()
+        let warmup_frames: i32 = env_var("ROLLBACK_TEST_WARMUP")
             .and_then(|v| v.parse().ok())
             .unwrap_or(60);
         Some(Self {

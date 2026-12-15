@@ -128,7 +128,7 @@ impl RollbackHarness {
         let bf_c = Arc::clone(&boot_frame_atomic);
 
         let server_thread = thread::Builder::new()
-            .name("gopher64-harness".to_string())
+            .name("greedent64-harness".to_string())
             .spawn(move || server_loop(listener, sh_c, cv_c, run_c, quit_c, bf_c))
             .map_err(|e| format!("failed to spawn harness thread: {e}"))?;
 
@@ -473,7 +473,7 @@ fn dispatch_command(
         "ping" => Ok(serde_json::json!({
             "pong": true,
             "protocol_version": 1,
-            "emulator": "gopher64",
+            "emulator": "greedent64",
         })),
         "status" => {
             let g = shared.lock().unwrap();

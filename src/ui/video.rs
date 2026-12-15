@@ -61,7 +61,7 @@ pub fn init(device: &mut device::Device, netplay: bool) {
         }
     }
 
-    let window_title = std::ffi::CString::new("gopher64").unwrap();
+    let window_title = std::ffi::CString::new("Greedent64").unwrap();
 
     let mut flags = sdl3_sys::video::SDL_WINDOW_VULKAN
         | sdl3_sys::video::SDL_WINDOW_RESIZABLE

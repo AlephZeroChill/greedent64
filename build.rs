@@ -8,8 +8,22 @@ fn main() {
 
     #[cfg(feature = "gui")]
     {
+        // Mirror upstream `gopher64.po` translations to `greedent64.po` in OUT_DIR so
+        // `data/translations/` stays 100% untouched for clean upstream merges.
+        let out_translations =
+            std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("translations");
+        if let Ok(entries) = std::fs::read_dir("data/translations") {
+            for entry in entries.flatten() {
+                let src = entry.path().join("LC_MESSAGES").join("gopher64.po");
+                if src.is_file() {
+                    let dst_dir = out_translations.join(entry.file_name()).join("LC_MESSAGES");
+                    std::fs::create_dir_all(&dst_dir).unwrap();
+                    std::fs::copy(&src, dst_dir.join("greedent64.po")).unwrap();
+                }
+            }
+        }
         let slint_config = slint_build::CompilerConfiguration::new()
-            .with_bundled_translations("data/translations")
+            .with_bundled_translations(&out_translations)
             .with_edition((1, 19));
         slint_build::compile_with_config("src/ui/gui/appwindow.slint", slint_config).unwrap();
     }

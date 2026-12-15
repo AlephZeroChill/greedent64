@@ -851,11 +851,14 @@ impl CpuJit {
     #[cold]
     #[inline(never)]
     pub fn new(sync_only: bool) -> Self {
-        let allow_tail_chain = !sync_only && std::env::var_os("GOPHER64_NO_TAIL_CHAIN").is_none();
+        let allow_tail_chain = !sync_only
+            && std::env::var_os("GREEDENT64_NO_TAIL_CHAIN").is_none()
+            && std::env::var_os("GOPHER64_NO_TAIL_CHAIN").is_none();
         let count_per_op: u32 = if sync_only {
             1
         } else {
-            std::env::var("GOPHER64_COUNT_PER_OP")
+            std::env::var("GREEDENT64_COUNT_PER_OP")
+                .or_else(|_| std::env::var("GOPHER64_COUNT_PER_OP"))
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1)
@@ -882,7 +885,8 @@ impl CpuJit {
                 }; L1_CACHE_SIZE],
             ),
             pages,
-            stats_enabled: std::env::var_os("GOPHER64_JIT_STATS").is_some(),
+            stats_enabled: std::env::var_os("GREEDENT64_JIT_STATS").is_some()
+                || std::env::var_os("GOPHER64_JIT_STATS").is_some(),
             stat_compiles: 0,
             stat_flushes: 0,
             stat_false_dirty: 0,

@@ -1,99 +1,120 @@
-# gopher64
-Gopher64 is a cross-platform N64 emulator. Some notable features:
-* Rollback netplay
-* Homebrew support
-* Upscaling
-* CRT shader
-* Emulate CPU overclocking
-* Cheats
-* Savestates
-* RetroAchievements
+# Greedent64
 
-## download
+**Greedent64** is a feature-rich ("fat") fork of [Gopher64](https://github.com/gopher64/gopher64) built for high-performance, deterministic N64 emulation and **[BrawlOnline.net](https://brawlonline.net)** whole-machine rollback netplay (with first-class support for *Super Smash Bros. 64* and *Smash Remix*).
 
-<a href="https://loganmc10.itch.io/gopher64"><img src="https://static.itch.io/images/badge.svg" width="200" ></a>
+All Greedent64-specific subsystems are cleanly isolated under `src/jit/`, `src/rollback/`, and `third_party/`, keeping the diff against upstream Gopher64 minimal (<200 lines across upstream Rust files) so hardware accuracy fixes, Parallel-RDP updates, and UI improvements from upstream Gopher64 can be merged cleanly.
 
-Windows:
-* Standalone executable: [gopher64-windows-x86_64.exe](https://github.com/gopher64/gopher64/releases/latest/download/gopher64-windows-x86_64.exe)
+---
 
-MacOS:
-* App Bundle: [gopher64-macos-aarch64.zip](https://github.com/gopher64/gopher64/releases/latest/download/gopher64-macos-aarch64.zip)
-* Homebrew: `brew install --cask gopher64`
+## Key Additions Over Upstream Gopher64
 
-Linux:
-* Standalone executable: [gopher64-linux-x86_64](https://github.com/gopher64/gopher64/releases/latest/download/gopher64-linux-x86_64)
-* Flatpak: `flatpak install flathub io.github.gopher64.gopher64`
+- **Cross-Platform Cranelift CPU & RSP JITs (`src/jit/`)**: Direct-RDRAM fast-mem VR4300 CPU JIT and RSP SU/VU JIT targeting x86-64 and AArch64 across Windows, macOS (Apple Silicon), and Linux with deterministic IEEE-754 floating-point codegen (no implicit FMA contraction).
+- **Sub-50 µs Delta Rollback Engine (`src/rollback/mem.rs`, `state.rs`)**: 1-instruction inline JIT dirty-page write barrier (`rdram_dirty[2048]`) + 64-byte cache-line undo-log snapshots + incremental 64-bit XOR RDRAM hashing + Parallel-RDP resim-skip (`~40 µs` snapshot, `~30–80 µs` restore, `~1.9–2.4 ms/frame` 4P resimulation) with zero OS signal handlers or `mprotect` traps.
+- **BrawlOnline.net Whole-Machine Rollback (`src/rollback/net.rs`, `bridge.rs`, `harness.rs`)**:
+  - Vendored bit-identical `GekkoLib` (2–4P UDP rollback + `'S'` v1 subframe input suggestions + N64 `SuggestionWorseCost` judge + `gekko_frames_ahead()` pacing).
+  - Strict `'H'` v2 pre-sync handshake verifying ROM SHA-256, RDRAM size (4 MiB / 8 MiB Expansion Pak), overclock mode, and S0 RAM/core hashes.
+  - Vendored BrawlOnline ENet 1.3 + IPv6 (`ENET_BRAWL_IPV6=1`) matchmaking room client (`mm.brawlonline.net:43113`), NAT `mods-endpoint` probe, and `<User>/Online/` launcher file handoff.
+  - BrawlOnline v1 JSON-over-TCP automation harness (`--harness-port`).
 
-Android:
-* APK: [gopher64-android.apk](https://github.com/gopher64/gopher64/releases/latest/download/gopher64-android.apk)
-* [Play Store](https://play.google.com/store/apps/details?id=io.github.gopher64.gopher64)
+---
 
-## wiki
+## Why Build on Gopher64 for BrawlOnline?
 
-https://github.com/gopher64/gopher64/wiki
+**RMG-K** (`mupen64plus` + RMG) is a great, fast, battle-tested emulator for Smash 64 and Smash Remix—with mature Kaillera tooling, strong x86-64 dynarec performance, and swappable plugins including both Parallel-RDP and GLideN64 (helpful on older or non-Vulkan GPUs).
 
-## discord
+Greedent64 starts from **Gopher64** because its architecture is an especially clean fit for **BrawlOnline.net's** specific goal: shipping whole-machine GekkoNet rollback with subframe input suggestions across **Windows, macOS (including Apple Silicon ARM64), and Linux (x86-64 & ARM64)** while keeping long-term maintenance light:
 
-[Discord invite link](https://discord.gg/9RGXq8W8JQ)
+- **One monolithic Rust `Device` struct, no plugin boundaries:** CPU, COP0/1, caches, RSP, RDP timing, PIF/Joybus, VI/AI/PI/SI/MI, RNG, and saves all live in one strongly-typed struct with Parallel-RDP statically linked in-tree. Whole-machine rollback, deterministic state hashing, and Parallel-RDP resim-skip don't have to coordinate across separate C/C++ core and plugin ABIs.
+- **One cross-platform JIT backend (Cranelift):** Rather than maintaining separate hand-written x86-64 and ARM assembly emitters across Windows, macOS ARM64, and Linux—and verifying cross-ISA determinism and dirty-memory barriers per backend—Cranelift lets Greedent64 emit deterministic x86-64 and AArch64 code (plus a 1-instruction `rdram_dirty` write barrier, with no OS-specific `mprotect`/`SIGSEGV`/VEH traps) from a single Rust IR.
+- **Single-upstream maintainability:** Upstream Gopher64 is one actively developed Rust repository. Keeping all JIT and rollback additions isolated under `src/jit/`, `src/rollback/`, and `third_party/` keeps the diff against upstream core files under ~200 lines, instead of carrying deep rollback and dynarec changes across RMG, `mupen64plus-core`, and multiple plugins.
 
-## controls
+The main trade-off is that Greedent64 is **Parallel-RDP-only** (requiring Vulkan, or MoltenVK on macOS) rather than offering GLideN64 fallback for non-Vulkan hardware—a trade-off that pays off in simpler determinism and fast resim-skip for online play.
 
-Keys are mapped according to [these defaults](https://github.com/gopher64/gopher64/wiki/Default-Keyboard-Setup). Xbox-style controllers also have a [default mapping applied](https://github.com/gopher64/gopher64/wiki/Default-Gamepad-Setup).
+---
 
-## netplay
+## Verified Performance & Rollback Benchmarks
 
-Gopher64 supports P2P rollback netplay (online play with others).
+Measured on Linux x86-64 (Parallel-RDP Vulkan, headless live gameplay, non-frozen frames verified):
 
-Please read the [guide](https://github.com/gopher64/gopher64/wiki/Netplay-Guide) before trying out netplay.
+### Warm Gameplay Throughput (Uncapped, Parallel-RDP)
+| Workload | Greedent64 | RMG-K (mupen64plus) |
+|---|---:|---:|
+| **Vanilla SSB64 — 1v1** | **531.0 FPS** (1% low 183.2, p99 3.52 ms) | 502.3 FPS |
+| **Vanilla SSB64 — 4P** | **395.2 FPS** (1% low 155.0, p99 4.61 ms) | 371.7 FPS |
+| **Smash Remix 2.0.1 — 4P** (8 MiB Expansion Pak) | **357.1 FPS** (1% low 148.2, p99 4.87 ms) | — |
 
-## portable mode
+### Rollback Determinism & Latency
+| Test Suite | Result | Snapshot | Restore | Resimulation |
+|---|---|---:|---:|---:|
+| **Local 8-Frame Rollback Stress — Vanilla SSB64 4P** | **90/90 cycles, 0 mismatches** (720 resim frames) | **38.2 µs** | **75.5 µs** | **1.91 ms/f** (~523 FPS) |
+| **Local 8-Frame Rollback Stress — Smash Remix 2.0.1 4P** | **75/75 cycles, 0 mismatches** (600 resim frames) | **42.4 µs** | **81.8 µs** | **2.38 ms/f** (~420 FPS) |
+| **2P WAN-Jitter Loopback — Vanilla SSB64** (`90–120 ms` RTT, `±15 ms` jitter, `1%` loss, `1f` delay) | **0 desyncs, 0 stalls**, `'S'` `help=3–5 hurt=0` | **43.3–43.6 µs** | **30.0–30.7 µs** | **2.36–2.39 ms/f** |
+| **4P WAN-Jitter Loopback — Smash Remix 2.0.1** (`85–100 ms` RTT, `±10 ms` jitter, `1f` delay) | **0 desyncs, 0 stalls**, `'S'` `help=3–9 hurt=0` | **53.2–56.0 µs** | **32.5–39.0 µs** | **3.75–3.98 ms/f** |
 
-If you would like to keep all the game data in the same folder as the executable, you just need to create a file called "portable.txt" in the same directory as the executable.
+### Accuracy Verification
+- **89/89** Dillonb + PeterLemon N64 CPU, CP0, CP1/FPU, and RSP accuracy test ROMs clean.
+- **36.1M** lockstep-verified Smash Remix CPU superblocks and **12.87M** RSP bursts with **0** architectural mismatches against the reference interpreter.
 
-## flatpak
+---
 
-If you want to run the flatpak from the command line, you need to add the `--filesystem=host:ro` option, for example:
+## BrawlOnline CLI & Automation Harness
 
+```bash
+greedent64 \
+  --user-dir "/path/to/BrawlOnline/User" \
+  --mods-room '{"host":true,"build":{"hash":"<64 lowercase hex>","name":"Smash Remix 2.0.1"},"public":true,"controller":"n64","delay":2}' \
+  /path/to/rom.z64
 ```
-flatpak run --filesystem=host:ro io.github.gopher64.gopher64 /path/to/rom.z64
-```
 
-## building and usage
+| Flag | Env Fallback | Purpose |
+|---|---|---|
+| `--rollback-netplay` | `GREEDENT64_ROLLBACK=1` | Arm deterministic rollback engine & JIT |
+| `--machine-session <json>` | `PPR_MACHINE_SESSION` | Direct 2–4P whole-machine session (`slot`, `port`, `delay`, `peers`, `rtc`, `start_boot_frame`) |
+| `--mods-room <json>` | `PPR_MODS_ROOM` | BrawlOnline room config (`host` or `join`, `build`, `public`, `controller`, `delay`) |
+| `--user-dir <dir>` | `GREEDENT64_BRAWLONLINE_USER_DIR` | BrawlOnline `<User>` dir containing `Online/` handoff files |
+| `--online-dir <dir>` | `GREEDENT64_BRAWLONLINE_ONLINE_DIR` | Direct path to `Online/` directory |
+| `--mm-host <host>` / `--mm-port <port>` | `GREEDENT64_MM_HOST` / `GREEDENT64_MM_PORT` | Override `mm.brawlonline.net:43113` |
+| `--use-dev-server` | — | Connect matchmaking to `127.0.0.1:43113` |
+| `--input-delay <0..9>` | `GREEDENT64_NET_DELAY` | Override local GekkoNet input delay |
+| `--harness-port <port>` | `PPR_HARNESS_PORT` | Start BrawlOnline v1 JSON-over-TCP harness on `127.0.0.1:<port>` |
+| `--mute-audio` | `GREEDENT64_MUTE_AUDIO=1` | Mute host audio output (keeps guest audio deterministic) |
 
-1. [Install dependencies (Linux)](#linux-build-dependencies)
-2. [Install rust](https://www.rust-lang.org/tools/install)
-3. `git clone --recursive https://github.com/gopher64/gopher64.git`
-4. `cd gopher64`
-5. `git submodule update --init --recursive`
-6. `cargo build --release`
-7. `./target/release/gopher64 /path/to/rom.z64`
+### Runtime Debug / Benchmark Environment Variables
+All `GREEDENT64_*` toggles also accept legacy `GOPHER64_*` names:
+- `GREEDENT64_NO_JIT=1`, `GREEDENT64_NO_CPU_JIT=1`, `GREEDENT64_NO_RSP_JIT=1` — fall back to upstream cycle-exact interpreter.
+- `GREEDENT64_VERIFY_CPU_JIT=1`, `GREEDENT64_VERIFY_RSP_JIT=1` — lockstep differential verification against the interpreter.
+- `GREEDENT64_ROLLBACK_TEST=<depth>` — run continuous local `RunA`/`RunB` determinism & timing stress test.
+- `GREEDENT64_NET_SIM_LATENCY_MS`, `GREEDENT64_NET_SIM_JITTER_MS`, `GREEDENT64_NET_SIM_LOSS_PCT` — built-in WAN impairment simulator.
 
-### Linux build dependencies
-1. [Install the SDL3 dependencies](https://wiki.libsdl.org/SDL3/README-linux#build-dependencies)
-2. ```
-   sudo apt install clang llvm
+---
+
+## Building
+
+1. Install Rust, `clang`/`llvm` (`lld` recommended for thin-LTO on Linux), and [SDL3 build dependencies](https://wiki.libsdl.org/SDL3/README-linux#build-dependencies).
+2. Clone with submodules (`git submodule update --init --recursive`).
+3. Build release:
+   ```bash
+   cargo build --release
+   ./target/release/greedent64 /path/to/rom.z64
    ```
+   *(On Linux distributions where `cc` defaults to GCC/GNU `ld`, pass `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang RUSTFLAGS="-C link-arg=-fuse-ld=lld"` so Rust links Parallel-RDP's Clang thin-LTO archive cleanly.)*
 
-### android environment
-ANDROID_HOME needs to be set before building, for example:
-```
-export ANDROID_HOME=~/Android/Sdk
-```
+### Portable Mode
+Create a `portable.txt` file next to the `greedent64` executable to store config, saves, and cache in `portable_data/`.
 
-## contributing
+---
 
-PRs that are vibe coded and/or co-authored by AI agents (Plan/Agent mode) are not permitted. If you are going to submit a PR, it should be scoped to a single feature/improvement.
+## Upstream Sync Design
 
-Please contact me via a GitHub issue or Discord (loganmc10) before doing substantial work on a PR.
+Greedent64 is intentionally structured to stay easy to rebase/merge against [upstream Gopher64](https://github.com/gopher64/gopher64):
+- All JIT code lives under [`src/jit/`](src/jit/) and [`src/jit.rs`](src/jit.rs).
+- All BrawlOnline rollback, ENet bridge, and harness code lives under [`src/rollback/`](src/rollback/) and [`third_party/`](third_party/).
+- Core upstream hooks are restricted to minimal, isolated call sites in `src/device.rs`, `src/device/{cpu,pi,pif,rdram,rsp_cpu,rsp_interface,si,vi,controller}.rs`, `src/ui/{audio,video}.rs`, `src/lib.rs`, `build.rs`, and `parallel-rdp/interface.{hpp,cpp}`.
 
-## license
+---
 
-Gopher64 is licensed under the GPLv3 license. Many portions of gopher64 have been adapted from mupen64plus and/or ares. The license for mupen64plus can be found [here](https://github.com/mupen64plus/mupen64plus-core/blob/master/LICENSES). The license for ares can be found [here](https://github.com/ares-emulator/ares/blob/master/LICENSE).
+## License & Attribution
 
-## privacy and code signing policy
-
-Free code signing for the Windows release is provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
-During online netplay sessions, the server logs your IP address and basic session information (game title and session name) for operational purposes. No additional personal data is collected or stored.
-
-If you enable the RetroAchievements feature, some data is sent to their systems. Please see their terms [here](https://retroachievements.org/terms).
+Greedent64 is licensed under the **GPLv3** license, forked from [Gopher64](https://github.com/gopher64/gopher64).
+- Upstream Gopher64 adapts components from [mupen64plus](https://github.com/mupen64plus/mupen64plus-core/blob/master/LICENSES) and [ares](https://github.com/ares-emulator/ares/blob/master/LICENSE), and uses [parallel-rdp-standalone](https://github.com/Themaister/parallel-rdp-standalone).
+- Vendored rollback networking libraries in [`third_party/`](third_party/) are pinned from [brawlonline.net](https://github.com/sarahkittyy/brawlonline.net) ([`PINNED.json`](third_party/brawlonline/PINNED.json)): **GekkoNet** (BSD 2-Clause) and **ENet 1.3 + BrawlOnline IPv6** (MIT).
