@@ -167,7 +167,11 @@ fn input_profiles(config: &ui::config::Config) -> Vec<String> {
         profiles.push(key.clone())
     }
 
-    // make sure default profile is always first
+    // make sure default profile is always first, followed by gamecube if present
+    if let Some(pos) = profiles.iter().position(|x| x == "gamecube") {
+        let gc_profile = profiles.remove(pos);
+        profiles.insert(0, gc_profile);
+    }
     if let Some(pos) = profiles.iter().position(|x| x == "default") {
         let default_profile = profiles.remove(pos);
         profiles.insert(0, default_profile);

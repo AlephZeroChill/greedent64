@@ -1149,3 +1149,81 @@ pub fn get_default_profile() -> ui::config::InputProfile {
         deadzone: DEADZONE_DEFAULT,
     }
 }
+
+/// Built-in GameCube (Smash 64 / Smash Remix) preset profile:
+/// - Main Stick -> N64 Analog Stick, C-Stick -> C-Buttons (slot 0)
+/// - A -> A, B -> B, Start -> Start, D-Pad -> D-Pad
+/// - X -> C-Up (Jump, slot 1), Y -> C-Down (Jump, slot 1)
+/// - L Trigger & R Trigger -> Z (Shield / Z-cancel on either trigger)
+/// - Z Button -> R (Grab), Keyboard X -> L (Taunt, avoids double-firing on L trigger)
+pub fn get_gamecube_profile() -> ui::config::InputProfile {
+    let mut profile = get_default_profile();
+    profile.inputs[Z_TRIG] = [
+        Some(ui::config::InputItem::ControllerAxis(
+            ui::config::InputControllerAxis {
+                id: i32::from(sdl3_sys::gamepad::SDL_GAMEPAD_AXIS_LEFT_TRIGGER),
+                axis: 1,
+                initial_state: 0,
+            },
+        )),
+        Some(ui::config::InputItem::ControllerAxis(
+            ui::config::InputControllerAxis {
+                id: i32::from(sdl3_sys::gamepad::SDL_GAMEPAD_AXIS_RIGHT_TRIGGER),
+                axis: 1,
+                initial_state: 0,
+            },
+        )),
+    ];
+    profile.inputs[U_CBUTTON][0] = Some(ui::config::InputItem::ControllerButton(
+        ui::config::InputKeyButton {
+            id: i32::from(sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_EAST), // GC X
+        },
+    ));
+    profile.inputs[D_CBUTTON][0] = Some(ui::config::InputItem::ControllerButton(
+        ui::config::InputKeyButton {
+            id: i32::from(sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_NORTH), // GC Y
+        },
+    ));
+    profile.inputs[L_TRIG][1] = None;
+    profile
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gamecube_smash64_preset_has_expected_bindings() {
+        let p = get_gamecube_profile();
+        assert!(!p.dinput);
+        assert_eq!(p.deadzone, DEADZONE_DEFAULT);
+        // L & R triggers both bound to Z (shield / Z-cancel)
+        assert!(matches!(
+            p.inputs[Z_TRIG][0],
+            Some(ui::config::InputItem::ControllerAxis(ref a))
+                if a.id == i32::from(sdl3_sys::gamepad::SDL_GAMEPAD_AXIS_LEFT_TRIGGER)
+        ));
+        assert!(matches!(
+            p.inputs[Z_TRIG][1],
+            Some(ui::config::InputItem::ControllerAxis(ref a))
+                if a.id == i32::from(sdl3_sys::gamepad::SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)
+        ));
+        // X -> C-Up, Y -> C-Down, C-Stick preserved on slot 1
+        assert!(matches!(
+            p.inputs[U_CBUTTON][0],
+            Some(ui::config::InputItem::ControllerButton(ref b))
+                if b.id == i32::from(sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_EAST)
+        ));
+        assert!(matches!(
+            p.inputs[D_CBUTTON][0],
+            Some(ui::config::InputItem::ControllerButton(ref b))
+                if b.id == i32::from(sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_NORTH)
+        ));
+        assert!(matches!(
+            p.inputs[U_CBUTTON][1],
+            Some(ui::config::InputItem::ControllerAxis(_))
+        ));
+        // L_TRIG controller slot cleared so L trigger doesn't double-fire taunt
+        assert!(p.inputs[L_TRIG][1].is_none());
+    }
+}

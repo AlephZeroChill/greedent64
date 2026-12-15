@@ -152,7 +152,12 @@ impl Config {
         let mut input_data: Option<Input> = None;
         if let Ok(config_file) = config_file {
             let result = serde_json::from_slice::<Config>(config_file.as_ref());
-            if let Ok(result) = result {
+            if let Ok(mut result) = result {
+                result
+                    .input
+                    .input_profiles
+                    .entry("gamecube".to_string())
+                    .or_insert_with(ui::input_profile::get_gamecube_profile);
                 return result;
             }
 
@@ -169,6 +174,10 @@ impl Config {
         input_profiles.insert(
             "default".to_string(),
             ui::input_profile::get_default_profile(),
+        );
+        input_profiles.insert(
+            "gamecube".to_string(),
+            ui::input_profile::get_gamecube_profile(),
         );
         Config {
             input: input_data.unwrap_or(Input {
