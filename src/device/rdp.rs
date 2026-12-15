@@ -18,7 +18,7 @@ pub const DPS_REGS_COUNT: usize = 4;
 
 /* DPC status - read */
 const DPC_STATUS_XBUS_DMEM_DMA: u32 = 1 << 0;
-const DPC_STATUS_FREEZE: u32 = 1 << 1;
+pub const DPC_STATUS_FREEZE: u32 = 1 << 1;
 const DPC_STATUS_FLUSH: u32 = 1 << 2;
 const DPC_STATUS_START_GCLK: u32 = 1 << 3;
 const DPC_STATUS_TMEM_BUSY: u32 = 1 << 4;
@@ -123,6 +123,12 @@ fn run_rdp(device: &mut device::Device) {
     };
     let now = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG] + rsp_cycles;
     let timer = ui::video::process_rdp_list(now);
+    if device.rsp.in_shadow_gfx {
+        // In shadow GFX execution, keep DPC idle so microcode polling DPC_STATUS never stalls.
+        device.rdp.regs_dpc[DPC_STATUS_REG] &=
+            !(DPC_STATUS_START_GCLK | DPC_STATUS_PIPE_BUSY | DPC_STATUS_CMD_BUSY);
+        return;
+    }
     device.rdp.regs_dpc[DPC_STATUS_REG] |= DPC_STATUS_START_GCLK | DPC_STATUS_PIPE_BUSY;
     device.rdp.regs_dpc[DPC_PIPEBUSY_REG] = 0xFFFFFF;
 
@@ -206,6 +212,13 @@ pub fn init(device: &mut device::Device) {
     device.rdp.regs_dpc[DPC_STATUS_REG] |=
         DPC_STATUS_START_GCLK | DPC_STATUS_PIPE_BUSY | DPC_STATUS_CBUF_READY;
     device.rdp.regs_dpc[DPC_PIPEBUSY_REG] = 0xFFFFFF;
+}
+
+pub fn schedule_shadow_dp_complete(device: &mut device::Device, delay: u64) {
+    device.rdp.regs_dpc[DPC_STATUS_REG] |=
+        DPC_STATUS_START_GCLK | DPC_STATUS_PIPE_BUSY | DPC_STATUS_CMD_BUSY;
+    device.rdp.regs_dpc[DPC_PIPEBUSY_REG] = 0xFFFFFF;
+    device::events::create_event(device, device::events::EVENT_TYPE_DP, delay);
 }
 
 pub fn rdp_interrupt_event(device: &mut device::Device) {

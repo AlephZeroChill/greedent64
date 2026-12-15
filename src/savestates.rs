@@ -271,6 +271,7 @@ pub fn load_savestate(device: &mut device::Device, rewind: bool, rewind_frame: O
 
     if loaded {
         device.jit.on_state_loaded();
+        device.rsp.shadow_aud_overlay.clear();
         if rollback {
             ui::audio::update_freq(device);
         } else {

@@ -185,12 +185,17 @@ pub fn update_screen(device: &mut device::Device) {
     let in_rollback =
         netplay::in_rollback(device.netplay.as_ref()) || crate::rollback::is_resimulating(device);
     if !in_rollback {
+        device.jit.begin_frame();
         // Weave serrated output in the renderer even if the guest counter is progressive.
         ui::video::set_register(VI_CURRENT_REG as u32, device.vi.scanout_field as u32);
         ui::video::render_frame();
     }
 
-    let (speed_limiter_toggled, paused) = ui::video::check_callback(device);
+    let (speed_limiter_toggled, paused) = if in_rollback {
+        (false, false)
+    } else {
+        ui::video::check_callback(device)
+    };
 
     if speed_limiter_toggled {
         reset_pace_deadline(device);

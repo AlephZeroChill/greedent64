@@ -232,8 +232,10 @@ struct LocalSelfTest {
     depth: i32,
     interval: i32,
     warmup_frames: i32,
+    audit_diff: bool,
     cycle_start_frame: i32,
     run_a: Vec<(i32, u64, u64, [ui::input::InputData; 4])>,
+    run_a_ram: Vec<Vec<u8>>,
     resim_idx: Option<usize>,
     cycles_passed: u64,
     mismatches: u64,
@@ -256,8 +258,10 @@ impl LocalSelfTest {
             depth: depth.min(16),
             interval,
             warmup_frames,
+            audit_diff: has_env("ROLLBACK_AUDIT"),
             cycle_start_frame: -1,
             run_a: Vec::with_capacity(16),
+            run_a_ram: Vec::new(),
             resim_idx: None,
             cycles_passed: 0,
             mismatches: 0,
@@ -291,6 +295,10 @@ impl RollbackStateStore {
     /// Capture a full lightweight snapshot (`RdramDeltaTracker` + `CoreSnapshot`) for `frame`.
     /// Returns `(snap_id, ram_hash, core_hash)`.
     pub fn save_frame(&mut self, device: &mut device::Device, frame: i32) -> (u64, u64, u64) {
+        device
+            .rsp
+            .shadow_aud_overlay
+            .sync_cpu_writes(&device.jit.cpu_tracking.rdram_dirty, &device.rdram.mem);
         let (snap_id, ram_hash) = if !self.mem.is_armed() {
             self.core_snaps.clear();
             self.mem.init(
@@ -434,6 +442,7 @@ pub struct RollbackEngine {
     pub resimulating: bool,
     pub replaying_audio: bool,
     pub mute_audio: bool,
+    pub shadow_gfx: bool,
     pub current_inputs: Option<[ui::input::InputData; 4]>,
     pending_ops: VecDeque<AdvanceOp>,
     active_op: Option<AdvanceOp>,
@@ -526,6 +535,7 @@ impl RollbackEngine {
             resimulating: false,
             replaying_audio: false,
             mute_audio: resolved.mute_audio,
+            shadow_gfx: !has_env("NO_GFX_RSP_SKIP"),
             current_inputs: None,
             pending_ops: VecDeque::with_capacity(16),
             active_op: None,
@@ -734,6 +744,13 @@ fn fold_checksum32(ram_hash: u64, core_hash: u64) -> u32 {
 #[inline]
 pub fn is_resimulating(device: &device::Device) -> bool {
     device.rollback.as_ref().is_some_and(|r| r.resimulating)
+}
+
+/// True when rollback mode should shadow-isolate `M_GFXTASK` and `M_AUDTASK` on visible frames
+/// and skip them during resimulation.
+#[inline]
+pub fn shadow_gfx_enabled(device: &device::Device) -> bool {
+    device.rollback.as_ref().is_some_and(|r| r.shadow_gfx)
 }
 
 /// True when the rollback engine owns 60 Hz frame pacing (`gekko_frames_ahead()` loop).
@@ -947,6 +964,39 @@ fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Devic
                 "[ROLLBACK-TEST] MISMATCH at frame={} (step {}/{}): ram={:#018x} (exp {:#018x}) core={:#018x} (exp {:#018x})",
                 cur_frame, idx, st.depth, ram_hash, exp_ram, core_hash, exp_core
             );
+            if st.audit_diff
+                && let Some(exp_bytes) = st.run_a_ram.get(idx)
+            {
+                let mut diff_pages = Vec::new();
+                let mut first_diffs = Vec::new();
+                for p in 0..(device.rdram.mem.len() / 4096) {
+                    let s = p * 4096;
+                    if device.rdram.mem[s..s + 4096] != exp_bytes[s..s + 4096] {
+                        diff_pages.push(p);
+                        if first_diffs.len() < 8 {
+                            for off in (s..s + 4096).step_by(4) {
+                                if device.rdram.mem[off..off + 4] != exp_bytes[off..off + 4] {
+                                    let a = u32::from_ne_bytes(
+                                        device.rdram.mem[off..off + 4].try_into().unwrap(),
+                                    );
+                                    let b = u32::from_ne_bytes(
+                                        exp_bytes[off..off + 4].try_into().unwrap(),
+                                    );
+                                    first_diffs.push((off, a, b));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "[AUDIT-DIFF] frame={cur_frame} diff_pages={} first_page={:#x?} last_page={:#x?} samples={:x?}",
+                    diff_pages.len(),
+                    diff_pages.first().map(|p| p * 4096),
+                    diff_pages.last().map(|p| p * 4096),
+                    first_diffs
+                );
+            }
         }
 
         if idx + 1 < st.run_a.len() {
@@ -968,6 +1018,7 @@ fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Devic
 
         st.resim_idx = None;
         st.run_a.clear();
+        st.run_a_ram.clear();
         st.cycles_passed += 1;
         let cycles = st.cycles_passed;
         let mismatches = st.mismatches;
@@ -1029,6 +1080,9 @@ fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Devic
                 *slot = ui::input::get(&mut device.ui, ch);
             }
             st.run_a.push((cur_frame, ram_hash, core_hash, inputs));
+            if st.audit_diff {
+                st.run_a_ram.push(device.rdram.mem.clone());
+            }
             rb.current_inputs = Some(inputs);
         } else if !st.run_a.is_empty() {
             let mut inputs = [ui::input::InputData::default(); 4];
@@ -1036,6 +1090,9 @@ fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Devic
                 *slot = ui::input::get(&mut device.ui, ch);
             }
             st.run_a.push((cur_frame, ram_hash, core_hash, inputs));
+            if st.audit_diff {
+                st.run_a_ram.push(device.rdram.mem.clone());
+            }
 
             if st.run_a.len() as i32 > st.depth {
                 let base_frame = st.cycle_start_frame;

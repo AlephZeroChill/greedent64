@@ -29,7 +29,8 @@ use std::mem::{ManuallyDrop, offset_of};
 const WORDS_PER_PAGE: usize = 1024;
 const MAX_BLOCK_INSNS: usize = 64;
 const MAX_LOOP_BLOCKS: usize = 8;
-const COMPILE_THRESHOLD: u8 = 12;
+const COMPILE_THRESHOLD: u16 = 12;
+const TIER1_PROMOTE_THRESHOLD: u16 = 128;
 const MAX_ORPHANED_COMPILES: u64 = 32_000;
 /// 128K direct-mapped entries (512 KiB guest PC span) eliminates L1 wraparound collisions
 /// across large 4P / Smash Remix Expansion Pak code footprints (`0x8000_0000..0x8055_0000`).
@@ -106,8 +107,9 @@ struct L1Entry {
 struct CpuPage {
     entries: Box<[usize; WORDS_PER_PAGE]>,
     compiled_mask: [u64; 16],
+    tier1_mask: [u64; 16],
     code_words: [u64; 16],
-    hits: Box<[u8; WORDS_PER_PAGE]>,
+    hits: Box<[u16; WORDS_PER_PAGE]>,
     compiled_count: u16,
     flush_count: u16,
     words_hash: u64,
@@ -160,7 +162,8 @@ impl Drop for CpuCompiler {
 pub struct CpuJit {
     _trampoline_compiler: CpuCompiler,
     trampoline: CpuTrampolineFn,
-    compiler: CpuCompiler,
+    compiler_t0: CpuCompiler,
+    compiler_t1: CpuCompiler,
     allow_tail_chain: bool,
     count_per_op: u32,
     orphaned_compiles: u64,
@@ -168,6 +171,7 @@ pub struct CpuJit {
     pages: Vec<Option<CpuPage>>,
     stats_enabled: bool,
     stat_compiles: u64,
+    stat_tier1_compiles: u64,
     stat_flushes: u64,
     stat_false_dirty: u64,
     stat_flush_alls: u64,
@@ -866,7 +870,8 @@ impl CpuJit {
         };
         let mut trampoline_compiler = CpuCompiler::new("none");
         let trampoline = trampoline_compiler.compile_trampoline();
-        let compiler = CpuCompiler::new("speed");
+        let compiler_t0 = CpuCompiler::new("none");
+        let compiler_t1 = CpuCompiler::new("speed");
 
         let mut pages = Vec::with_capacity(CPU_JIT_PAGES);
         pages.resize_with(CPU_JIT_PAGES, || None);
@@ -874,7 +879,8 @@ impl CpuJit {
         Self {
             _trampoline_compiler: trampoline_compiler,
             trampoline,
-            compiler,
+            compiler_t0,
+            compiler_t1,
             allow_tail_chain,
             count_per_op,
             orphaned_compiles: 0,
@@ -888,6 +894,7 @@ impl CpuJit {
             stats_enabled: std::env::var_os("GREEDENT64_JIT_STATS").is_some()
                 || std::env::var_os("GOPHER64_JIT_STATS").is_some(),
             stat_compiles: 0,
+            stat_tier1_compiles: 0,
             stat_flushes: 0,
             stat_false_dirty: 0,
             stat_flush_alls: 0,
@@ -941,7 +948,8 @@ impl CpuJit {
         tracking.code_page_flags.fill(0);
         tracking.code_words.fill([0; 16]);
         tracking.dirty_pages = [0; CPU_JIT_PAGE_WORDS];
-        self.compiler = CpuCompiler::new("speed");
+        self.compiler_t0 = CpuCompiler::new("none");
+        self.compiler_t1 = CpuCompiler::new("speed");
         self.orphaned_compiles = 0;
     }
 
@@ -1005,6 +1013,7 @@ impl CpuJit {
                     page.words_hash = 0;
                     page.entries.fill(0);
                     page.compiled_mask = [0; 16];
+                    page.tier1_mask = [0; 16];
                     page.hits.fill(0);
                 }
                 if let Some(cm) = compiled_to_clear {
@@ -1022,6 +1031,7 @@ impl CpuJit {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn lookup_or_compile(
         &mut self,
         rdram: &[u8],
@@ -1029,15 +1039,19 @@ impl CpuJit {
         entry_pc: u64,
         fr_mode: bool,
         force_compile: bool,
+        allow_tier1_promote: bool,
         allow_tail_chain: bool,
     ) -> usize {
         let phys = entry_pc & 0x1FFF_FFFF;
         let page_idx = (phys >> 12) as usize;
         let word_idx = ((phys & 0xFFF) >> 2) as usize;
+        let chunk = word_idx >> 6;
+        let bit = 1u64 << (word_idx & 63);
 
         let page = self.pages[page_idx].get_or_insert_with(|| CpuPage {
             entries: Box::new([0; WORDS_PER_PAGE]),
             compiled_mask: [0; 16],
+            tier1_mask: [0; 16],
             code_words: [0; 16],
             hits: Box::new([0; WORDS_PER_PAGE]),
             compiled_count: 0,
@@ -1047,12 +1061,46 @@ impl CpuJit {
 
         let func = page.entries[word_idx];
         if func != 0 {
+            if (page.tier1_mask[chunk] & bit) != 0 {
+                if allow_tail_chain {
+                    let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
+                    self.l1[l1_idx].func = func;
+                    self.l1[l1_idx].pc = entry_pc;
+                }
+                return func;
+            }
+
+            // Tier-0 compiled block: count hits and promote hot blocks to Tier-1 (opt_level=speed)
+            // outside of rollback resimulation bursts, bounded per frame to prevent frame hitches.
+            let c = page.hits[word_idx].saturating_add(1);
+            page.hits[word_idx] = c;
+            if c < TIER1_PROMOTE_THRESHOLD
+                || !allow_tier1_promote
+                || tracking.tier1_promote_budget == 0
+            {
+                return func;
+            }
+
+            tracking.tier1_promote_budget -= 1;
+            let (f1, _) = self.compiler_t1.compile_block(
+                rdram,
+                entry_pc,
+                fr_mode,
+                allow_tail_chain,
+                self.count_per_op,
+            );
+            let page = self.pages[page_idx].as_mut().unwrap();
+            page.entries[word_idx] = f1;
+            page.tier1_mask[chunk] |= bit;
+            self.orphaned_compiles += 1;
+            self.stat_tier1_compiles += 1;
+
             if allow_tail_chain {
                 let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
-                self.l1[l1_idx].func = func;
+                self.l1[l1_idx].func = f1;
                 self.l1[l1_idx].pc = entry_pc;
             }
-            return func;
+            return f1;
         }
 
         if !force_compile {
@@ -1068,20 +1116,41 @@ impl CpuJit {
             }
         }
 
-        let (f, words_mask) = self.compiler.compile_block(
-            rdram,
-            entry_pc,
-            fr_mode,
-            allow_tail_chain,
-            self.count_per_op,
-        );
+        // First compile: in rollback/netplay mode (`force_compile`), compile immediately with
+        // Tier-0 (`opt_level=none` / fastalloc) so cold blocks avoid `regalloc2::ion` + `EgraphPass`
+        // while remaining 100% bit-identical to Tier-1. Offline mode already passed the hit
+        // threshold so it compiles directly to Tier-1.
+        let compile_tier1 = !force_compile;
+        let (f, words_mask) = if compile_tier1 {
+            self.compiler_t1.compile_block(
+                rdram,
+                entry_pc,
+                fr_mode,
+                allow_tail_chain,
+                self.count_per_op,
+            )
+        } else {
+            self.compiler_t0.compile_block(
+                rdram,
+                entry_pc,
+                fr_mode,
+                allow_tail_chain,
+                self.count_per_op,
+            )
+        };
 
         let page = self.pages[page_idx].as_mut().unwrap();
         if page.entries[word_idx] == 0 {
             page.compiled_count = page.compiled_count.saturating_add(1);
         }
         page.entries[word_idx] = f;
-        page.compiled_mask[word_idx >> 6] |= 1u64 << (word_idx & 63);
+        page.compiled_mask[chunk] |= bit;
+        if compile_tier1 {
+            page.tier1_mask[chunk] |= bit;
+            self.stat_tier1_compiles += 1;
+        } else {
+            page.hits[word_idx] = 1;
+        }
         for k in 0..16 {
             page.code_words[k] |= words_mask[k];
             tracking.code_words[page_idx][k] |= words_mask[k];
@@ -1090,7 +1159,7 @@ impl CpuJit {
         tracking.code_page_flags[page_idx] = 1;
         page.words_hash = Self::hash_rdram_page_words(rdram, page_idx, &page.code_words);
 
-        if allow_tail_chain {
+        if compile_tier1 && allow_tail_chain {
             let l1_idx = ((entry_pc >> 2) as usize) & L1_CACHE_MASK;
             self.l1[l1_idx].func = f;
             self.l1[l1_idx].pc = entry_pc;
@@ -1099,8 +1168,9 @@ impl CpuJit {
         self.stat_compiles += 1;
         if self.stats_enabled && self.stat_compiles.is_multiple_of(500) {
             eprintln!(
-                "[CPU-JIT] compiles={} page_flushes={} false_dirty={} flush_alls={} reclaims={} last_pc={:#x}",
+                "[CPU-JIT] compiles={} tier1={} page_flushes={} false_dirty={} flush_alls={} reclaims={} last_pc={:#x}",
                 self.stat_compiles,
+                self.stat_tier1_compiles,
                 self.stat_flushes,
                 self.stat_false_dirty,
                 self.stat_flush_alls,
@@ -1241,7 +1311,9 @@ pub fn run(device: &mut device::Device) {
 
     while device.cpu.running {
         let mut ran_block = false;
-        if !device.jit.cpu_tracking.any_dirty {
+        if !device.jit.cpu_tracking.any_dirty
+            && device.cpu.branch_state.state == device::cpu::State::Step
+        {
             let pc = ctx.pc;
             let entry = jit.l1[((pc >> 2) as usize) & L1_CACHE_MASK];
             if entry.pc == pc {
@@ -1291,12 +1363,14 @@ pub fn run(device: &mut device::Device) {
                 & device::cop0::COP0_STATUS_FR)
                 != 0;
             let force_compile = device.rollback.is_some() || device.netplay.is_some();
+            let allow_tier1_promote = !crate::rollback::is_resimulating(device);
             let func = jit.lookup_or_compile(
                 &device.rdram.mem,
                 &mut device.jit.cpu_tracking,
                 pc,
                 fr_mode,
                 force_compile,
+                allow_tier1_promote,
                 allow_tail,
             );
             if func == 0 {

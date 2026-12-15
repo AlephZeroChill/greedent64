@@ -85,14 +85,19 @@ pub fn trigger_event(device: &mut device::Device) {
     set_next_event(device);
 }
 
+#[inline(always)]
 fn set_next_event(device: &mut device::Device) {
-    device.cpu.next_event_count = u64::MAX;
-    for (pos, i) in device.cpu.events.iter().enumerate() {
-        if i.enabled && i.count < device.cpu.next_event_count {
-            device.cpu.next_event_count = i.count;
-            device.cpu.next_event = pos;
+    let mut best_count = u64::MAX;
+    let mut best_pos = 0usize;
+    for (pos, e) in device.cpu.events.iter().enumerate() {
+        let c = if e.enabled { e.count } else { u64::MAX };
+        if c < best_count {
+            best_count = c;
+            best_pos = pos;
         }
     }
+    device.cpu.next_event_count = best_count;
+    device.cpu.next_event = best_pos;
 }
 
 pub fn translate_events(device: &mut device::Device, old_count: u64, new_count: u64) {

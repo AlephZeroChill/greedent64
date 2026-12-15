@@ -149,8 +149,13 @@ pub(super) extern "C" fn cpu_helper_mem_slow(
             _ => unreachable!(),
         }
         if device.jit.cpu_tracking.any_dirty {
+            ctx.cycles = ctx.cycles.wrapping_add(1);
             ctx.pc = if after_pc != 0 { after_pc } else { ds_target };
-            ctx.exit_reason = EXIT_CONTINUE;
+            ctx.exit_reason = if ctx.cycles > ctx.next_event {
+                EXIT_EVENT
+            } else {
+                EXIT_CONTINUE
+            };
             return 1;
         }
         return 0;
@@ -206,13 +211,15 @@ pub(super) extern "C" fn cpu_helper_mem_slow(
     }
 
     device.cpu.branch_state.state = device::cpu::State::Step;
-    ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
+    let base_cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
+    ctx.cycles = base_cycles;
     ctx.next_event = device.cpu.next_event_count;
 
     if device.jit.cpu_tracking.any_dirty
-        || ctx.cycles > ctx.next_event
+        || base_cycles.wrapping_add(1) > ctx.next_event
         || device.cpu.next_event_count != prev_next_event
     {
+        ctx.cycles = base_cycles.wrapping_add(1);
         ctx.pc = if after_pc != 0 { after_pc } else { ds_target };
         ctx.exit_reason = if ctx.cycles > ctx.next_event {
             EXIT_EVENT
@@ -244,14 +251,16 @@ pub(super) extern "C" fn cpu_helper_mtc0(
     let prev_next_event = device.cpu.next_event_count;
     device.cpu.cop0.instrs[((opcode >> 21) & 0x1F) as usize](device, opcode);
 
-    ctx.cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
+    let base_cycles = device.cpu.cop0.regs[device::cop0::COP0_COUNT_REG];
+    ctx.cycles = base_cycles;
     ctx.next_event = device.cpu.next_event_count;
     let new_status = device.cpu.cop0.regs[device::cop0::COP0_STATUS_REG];
     if (prev_status ^ new_status) & (device::cop0::COP0_STATUS_CU1 | device::cop0::COP0_STATUS_FR)
         != 0
         || device.cpu.next_event_count != prev_next_event
-        || ctx.cycles > ctx.next_event
+        || base_cycles.wrapping_add(1) > ctx.next_event
     {
+        ctx.cycles = base_cycles.wrapping_add(1);
         ctx.pc = after_pc;
         ctx.exit_reason = if ctx.cycles > ctx.next_event {
             EXIT_EVENT

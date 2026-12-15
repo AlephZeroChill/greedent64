@@ -540,6 +540,10 @@ impl Device {
                 last_status_value: None,
                 run_after_dma: false,
                 pending_status: 0,
+                in_shadow_gfx: false,
+                in_shadow_aud: false,
+                shadow_rdram_undo: Vec::new(),
+                shadow_aud_overlay: rsp_interface::ShadowAudioOverlay::default(),
                 fifo: [rsp_interface::RspDma {
                     dir: rsp_interface::DmaDir::None,
                     length: 0,

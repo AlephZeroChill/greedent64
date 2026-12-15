@@ -128,19 +128,44 @@ pub fn play_audio(device: &mut device::Device, dram_addr: usize, length: u64) {
     }
 
     let frame_time = device::vi::frame_time(device);
+    let has_shadow_aud = !device.rsp.shadow_aud_overlay.is_empty();
     let audio = &mut device.ui.audio;
     audio.primary_buffer.resize(length as usize / 2, 0);
     let primary_buffer = &mut audio.primary_buffer;
     let mut i = 0;
-    while i < length as usize / 2 {
-        // Left channel
-        primary_buffer[i] = *device.rdram.mem.get(dram_addr + (i * 2) + 2).unwrap_or(&0) as i16
-            | ((*device.rdram.mem.get(dram_addr + (i * 2) + 3).unwrap_or(&0) as i16) << 8);
+    if has_shadow_aud {
+        let overlay = &device.rsp.shadow_aud_overlay;
+        let rdram = &device.rdram.mem;
+        if dram_addr.is_multiple_of(4) {
+            while i < length as usize / 2 {
+                let w = overlay.read_word(dram_addr + (i * 2), rdram);
+                // Left channel
+                primary_buffer[i] = w[2] as i16 | ((w[3] as i16) << 8);
+                // Right channel
+                primary_buffer[i + 1] = w[0] as i16 | ((w[1] as i16) << 8);
+                i += 2;
+            }
+        } else {
+            while i < length as usize / 2 {
+                let base = dram_addr + (i * 2);
+                primary_buffer[i] = overlay.read_byte(base + 2, rdram) as i16
+                    | ((overlay.read_byte(base + 3, rdram) as i16) << 8);
+                primary_buffer[i + 1] = overlay.read_byte(base, rdram) as i16
+                    | ((overlay.read_byte(base + 1, rdram) as i16) << 8);
+                i += 2;
+            }
+        }
+    } else {
+        while i < length as usize / 2 {
+            // Left channel
+            primary_buffer[i] = *device.rdram.mem.get(dram_addr + (i * 2) + 2).unwrap_or(&0) as i16
+                | ((*device.rdram.mem.get(dram_addr + (i * 2) + 3).unwrap_or(&0) as i16) << 8);
 
-        // Right channel
-        primary_buffer[i + 1] = *device.rdram.mem.get(dram_addr + (i * 2)).unwrap_or(&0) as i16
-            | ((*device.rdram.mem.get(dram_addr + (i * 2) + 1).unwrap_or(&0) as i16) << 8);
-        i += 2;
+            // Right channel
+            primary_buffer[i + 1] = *device.rdram.mem.get(dram_addr + (i * 2)).unwrap_or(&0) as i16
+                | ((*device.rdram.mem.get(dram_addr + (i * 2) + 1).unwrap_or(&0) as i16) << 8);
+            i += 2;
+        }
     }
 
     queue_audio(

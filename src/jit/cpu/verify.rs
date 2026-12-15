@@ -55,6 +55,7 @@ pub(super) fn run_verified(device: &mut device::Device) {
             pc,
             fr_mode,
             true,
+            true,
             false,
         );
 
