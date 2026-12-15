@@ -61,37 +61,290 @@ impl WireInput {
     }
 }
 
-/// Coarse N64 stick quantization buckets (deadzone 20, tilt 52, smash 70 out of ±85)
-/// matching BrawlOnline's subframe suggestion thresholds.
+/// Exact Super Smash Bros. 64 stick threshold map derived from `ssb-decomp-re`
+/// (`src/ft/ftcommon.h`, `ftmain.c`, `ftcommonwalk.c`, `ftcommondamage.c`, `ftcommonattacks3.c`).
+///
+/// SSB64 clamps each stick axis independently to `±80` (`I_CONTROLLER_RANGE_MAX = 80`) before
+/// any fighter state check, so excursions between `80` and `85` are invisible to gameplay.
+const SSB64_STICK_MAX: i32 = 80;
+/// X-axis threshold lines (symmetric ± because fighter facing `lr` is ±1):
+///  8: WalkSlow / air drift start (`ftcommonwalk.c:131`)
+/// 20: Turn, FTilt, Fair/Bair, Ledge, Throw, `tap_stick_x` buffer start (`ftmain.c:1320`)
+/// 26: WalkMiddle, Yoshi egg wiggle
+/// 30: TurnRun, double-jump turnaround
+/// 40: Capture mash
+/// 50: Run sustain
+/// 53: SDI / Kirby inhale wiggle
+/// 56: Dash, FSmash, Roll (`ESCAPE`), smash throw X
+/// 60: Teeter walk interrupt (`OTTOTTO_WALK`)
+/// 62: WalkFast
+const SSB64_X_LINES: [i32; 10] = [8, 20, 26, 30, 40, 50, 53, 56, 60, 62];
+/// Y-axis UP threshold lines:
+/// 20: UpTilt, Uair, StandUp, Ledge, `tap_stick_y` buffer start (`ftmain.c:1345`)
+/// 40: Up-B (`FTCOMMON_SPECIALHI_STICK_RANGE_MIN`), capture mash
+/// 44: Run jumpsquat interrupt (`FTCOMMON_KNEEBEND_RUN_STICK_RANGE_MIN`)
+/// 53: Tap Jump (`KNEEBEND`), Double Jump (`JUMPAERIAL`), UpSmash, SDI, smash throw Y
+const SSB64_Y_UP_LINES: [i32; 4] = [20, 40, 44, 53];
+/// Y-axis DOWN threshold lines (`y <= -line`):
+/// 20: DownTilt, Dair, Ledge drop, `tap_stick_y` buffer start
+/// 40: Down-B (`FTCOMMON_SPECIALLW_STICK_RANGE_MIN`), capture mash
+/// 44: FallSpecial platform drop (`FTCOMMON_FALLSPECIAL_PASS_STICK_RANGE_MIN`)
+/// 53: Crouch (`SQUAT`), FastFall, Platform Drop (`PASS`), DownSmash, SDI, pipe enter
+const SSB64_Y_DOWN_LINES: [i32; 4] = [20, 40, 44, 53];
+/// Euclidean Smash DI radius squared (`FTCOMMON_DAMAGE_SMASH_DI_RANGE_MIN = 53`, `ftcommondamage.c:245`).
+const SSB64_SDI_RADIUS_SQ: i32 = 53 * 53;
+/// Directional tilt / aerial / smash 50° cone (`tan(50°) = 1.1917536`, scaled by 1000).
+const SSB64_TAN_50_MILLE: i32 = 1192;
+/// Minimum clamped stick delta for a post-crossing follow-up suggestion (avoids ±1 noise).
+const FOLLOW_MIN_STICK_DELTA: i32 = 2;
+const FOLLOW_GAP: Duration = Duration::from_millis(2);
+const ANALOG_PER_FRAME_ALL: u32 = 3;
+
 #[inline]
-fn stick_bucket_n64(v: i8) -> i32 {
-    let x = v as i32;
-    if x <= -70 {
-        -3
-    } else if x <= -52 {
-        -2
-    } else if x <= -20 {
-        -1
-    } else if x >= 70 {
-        3
-    } else if x >= 52 {
-        2
-    } else if x >= 20 {
-        1
+fn clamp_ssb64_axis(v: i8) -> i32 {
+    (v as i32).clamp(-SSB64_STICK_MAX, SSB64_STICK_MAX)
+}
+
+#[inline]
+fn lines_passed(abs_v: i32, lines: &[i32]) -> i8 {
+    let mut n = 0i8;
+    for &l in lines {
+        if abs_v >= l {
+            n += 1;
+        }
+    }
+    n
+}
+
+#[inline]
+fn ssb64_x_zone(x: i32) -> i8 {
+    if x >= 0 {
+        lines_passed(x, &SSB64_X_LINES)
     } else {
-        0
+        -lines_passed(-x, &SSB64_X_LINES)
     }
 }
 
-/// Returns true if `next` crosses a digital button edge or a gameplay stick bucket vs `prev`.
 #[inline]
-pub fn meaningful_change(prev: WireInput, next: WireInput) -> bool {
-    prev.buttons() != next.buttons()
-        || stick_bucket_n64(prev.stick_x()) != stick_bucket_n64(next.stick_x())
-        || stick_bucket_n64(prev.stick_y()) != stick_bucket_n64(next.stick_y())
+fn ssb64_y_zone(y: i32) -> i8 {
+    if y >= 0 {
+        lines_passed(y, &SSB64_Y_UP_LINES)
+    } else {
+        -lines_passed(-y, &SSB64_Y_DOWN_LINES)
+    }
 }
 
-/// GekkoNet subframe suggestion judge callback (`GekkoSuggestionJudge`).
+/// SSB64 50° directional attack/aerial cone (`ftcommonattacks3.c:52`, `ftcommonattackair.c:109`):
+/// 0 = neutral (`|x| < 20 && |y| < 20`), ±1 = horizontal (right/left), ±2 = vertical (up/down).
+#[inline]
+fn ssb64_attack_sector(x: i32, y: i32) -> i8 {
+    let ax = x.abs();
+    let ay = y.abs();
+    if ax < 20 && ay < 20 {
+        0
+    } else if ay * 1000 > ax * SSB64_TAN_50_MILLE {
+        if y > 0 { 2 } else { -2 }
+    } else if x >= 0 {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Discretized SSB64 gameplay state for an N64 control stick (after ±80 clamping).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Ssb64Zones {
+    pub x: i8,
+    pub y: i8,
+    pub sdi: bool,
+    pub attack_sector: i8,
+}
+
+impl Ssb64Zones {
+    #[inline]
+    pub fn of(input: WireInput) -> Self {
+        let x = clamp_ssb64_axis(input.stick_x());
+        let y = clamp_ssb64_axis(input.stick_y());
+        Self {
+            x: ssb64_x_zone(x),
+            y: ssb64_y_zone(y),
+            sdi: x * x + y * y >= SSB64_SDI_RADIUS_SQ,
+            attack_sector: ssb64_attack_sector(x, y),
+        }
+    }
+}
+
+/// One axis of the GekkoNet suggestion judge: true iff `s` (suggested) is on the wrong side of
+/// an SSB64 line, seen from `r` (real), compared to `p` (the player's last real input).
+#[inline]
+fn axis_worse(p: i32, s: i32, r: i32) -> bool {
+    if s == r {
+        return false;
+    }
+    if p == r || (s > r) != (p > r) {
+        return true;
+    }
+    (s - r).abs() > (p - r).abs()
+}
+
+/// Returns true if `next` crosses a digital button edge or an SSB64 stick/SDI/angle threshold.
+#[inline]
+pub fn meaningful_change(prev: WireInput, next: WireInput) -> bool {
+    prev.buttons() != next.buttons() || Ssb64Zones::of(prev) != Ssb64Zones::of(next)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SuggestRules {
+    /// Only emit on digital button edges or SSB64 threshold crossings.
+    Cross,
+    /// Emit on crossings, plus throttled follow-ups (`>= 2 ms`, `>= 2` clamped stick units or
+    /// reaching `±80` gate) on the same frame so GekkoNet's byte-exact prediction converges.
+    Follow,
+    /// Emit on any button edge or up to 3 analog changes per frame.
+    All,
+}
+
+impl SuggestRules {
+    fn from_env() -> Self {
+        let v = std::env::var("GREEDENT64_NET_SUGGEST_RULES")
+            .or_else(|_| std::env::var("GOPHER64_NET_SUGGEST_RULES"))
+            .or_else(|_| std::env::var("PPR_GPRB_SUGGEST_RULES"))
+            .unwrap_or_default();
+        match v.trim().to_ascii_lowercase().as_str() {
+            "all" => Self::All,
+            "cross" => Self::Cross,
+            "follow" => Self::Follow,
+            _ => Self::Follow,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cross => "cross",
+            Self::Follow => "follow",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SuggestDecision {
+    Crossing,
+    FollowUp,
+    HoldBack,
+}
+
+#[derive(Clone, Debug)]
+struct SuggestSenderState {
+    rules: SuggestRules,
+    sugg_frame: i32,
+    cross_frame: i32,
+    analog_sent: u32,
+    last_sent: Option<Instant>,
+}
+
+impl SuggestSenderState {
+    fn new(rules: SuggestRules) -> Self {
+        Self {
+            rules,
+            sugg_frame: -1,
+            cross_frame: -1,
+            analog_sent: 0,
+            last_sent: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.sugg_frame = -1;
+        self.cross_frame = -1;
+        self.analog_sent = 0;
+        self.last_sent = None;
+    }
+
+    fn evaluate(
+        &mut self,
+        target_frame: i32,
+        known: WireInput,
+        cur: WireInput,
+        now: Instant,
+    ) -> SuggestDecision {
+        if known == cur {
+            return SuggestDecision::HoldBack;
+        }
+        let buttons_differ = known.buttons() != cur.buttons();
+        let analog_sent = if target_frame == self.sugg_frame {
+            self.analog_sent
+        } else {
+            0
+        };
+
+        let decision = match self.rules {
+            SuggestRules::All => {
+                if !buttons_differ && analog_sent >= ANALOG_PER_FRAME_ALL {
+                    SuggestDecision::HoldBack
+                } else if meaningful_change(known, cur) {
+                    self.cross_frame = target_frame;
+                    SuggestDecision::Crossing
+                } else {
+                    SuggestDecision::FollowUp
+                }
+            }
+            SuggestRules::Cross | SuggestRules::Follow => {
+                if meaningful_change(known, cur) {
+                    self.cross_frame = target_frame;
+                    SuggestDecision::Crossing
+                } else if self.rules == SuggestRules::Follow
+                    && self.cross_frame == target_frame
+                    && self
+                        .last_sent
+                        .is_none_or(|t| now.saturating_duration_since(t) >= FOLLOW_GAP)
+                {
+                    let kx = clamp_ssb64_axis(known.stick_x());
+                    let ky = clamp_ssb64_axis(known.stick_y());
+                    let cx = clamp_ssb64_axis(cur.stick_x());
+                    let cy = clamp_ssb64_axis(cur.stick_y());
+                    let dx = (cx - kx).abs();
+                    let dy = (cy - ky).abs();
+                    let hit_gate = (cx.abs() == SSB64_STICK_MAX && kx.abs() < SSB64_STICK_MAX)
+                        || (cy.abs() == SSB64_STICK_MAX && ky.abs() < SSB64_STICK_MAX);
+                    if dx >= FOLLOW_MIN_STICK_DELTA || dy >= FOLLOW_MIN_STICK_DELTA || hit_gate {
+                        SuggestDecision::FollowUp
+                    } else {
+                        SuggestDecision::HoldBack
+                    }
+                } else {
+                    SuggestDecision::HoldBack
+                }
+            }
+        };
+
+        if decision != SuggestDecision::HoldBack {
+            self.last_sent = Some(now);
+            self.sugg_frame = target_frame;
+            self.analog_sent = analog_sent + u32::from(!buttons_differ);
+        }
+        decision
+    }
+}
+
+fn judge_by_bytes() -> bool {
+    static BY_BYTES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BY_BYTES.get_or_init(|| {
+        std::env::var("GREEDENT64_NET_SUGGEST_JUDGE")
+            .or_else(|_| std::env::var("PPR_GPRB_SUGGEST_JUDGE"))
+            .map(|v| v.trim().eq_ignore_ascii_case("bytes"))
+            .unwrap_or(false)
+    })
+}
+
+/// Calibrated SSB64 GekkoNet suggestion judge (`GekkoSuggestionJudge`).
+///
+/// GekkoNet's leaky bucket drains 1/frame and adds `cost * 200`, disabling a remote peer's
+/// suggestions once `_worse_bucket > 15 * 200` (15 cost points). Matching Slippi & BrawlOnline:
+/// - `3`: suggestion got a button wrong that `prev` had right.
+/// - `0`: suggestion fixed a button `prev` had wrong (and broke none).
+/// - `1`: buttons tied, and an SSB64 stick/SDI/50°-cone zone regressed vs `prev`.
+/// - `0`: otherwise (including harmless `±1` intra-zone jitter or `80..85` gate jitter).
 unsafe extern "C" fn suggestion_worse_cost(
     prev_bytes: *const u8,
     sugg_bytes: *const u8,
@@ -110,28 +363,32 @@ unsafe extern "C" fn suggestion_worse_cost(
         data: u32::from_ne_bytes(unsafe { *(real_bytes as *const [u8; 4]) }),
     };
 
-    let mut cost = 0u32;
-    let sugg_btns_changed = prev.buttons() ^ sugg.buttons();
-    let wrong_btns = sugg_btns_changed & (sugg.buttons() ^ real.buttons());
-    if wrong_btns != 0 {
-        cost += 100;
+    let prev_wrong = prev.buttons() ^ real.buttons();
+    let sugg_wrong = sugg.buttons() ^ real.buttons();
+    if (sugg_wrong & !prev_wrong) != 0 {
+        return 3;
+    }
+    if sugg_wrong != prev_wrong {
+        return 0;
     }
 
-    let px = stick_bucket_n64(prev.stick_x());
-    let sx = stick_bucket_n64(sugg.stick_x());
-    let rx = stick_bucket_n64(real.stick_x());
-    if sx != px && sx != rx {
-        cost += 50;
+    if judge_by_bytes() {
+        let err = |a: WireInput, b: WireInput| -> i32 {
+            let dx = (clamp_ssb64_axis(a.stick_x()) - clamp_ssb64_axis(b.stick_x())).abs();
+            let dy = (clamp_ssb64_axis(a.stick_y()) - clamp_ssb64_axis(b.stick_y())).abs();
+            dx.max(dy)
+        };
+        return u32::from(err(sugg, real) > err(prev, real));
     }
 
-    let py = stick_bucket_n64(prev.stick_y());
-    let sy = stick_bucket_n64(sugg.stick_y());
-    let ry = stick_bucket_n64(real.stick_y());
-    if sy != py && sy != ry {
-        cost += 50;
-    }
-
-    cost
+    let p = Ssb64Zones::of(prev);
+    let s = Ssb64Zones::of(sugg);
+    let r = Ssb64Zones::of(real);
+    let worse = axis_worse(p.x as i32, s.x as i32, r.x as i32)
+        || axis_worse(p.y as i32, s.y as i32, r.y as i32)
+        || (s.sdi != r.sdi && p.sdi == r.sdi)
+        || (s.attack_sector != r.attack_sector && p.attack_sector == r.attack_sector);
+    u32::from(worse)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -180,6 +437,9 @@ pub struct NetStats {
     pub desyncs_detected: u64,
     pub stall_waits: u64,
     pub suggestions_received: u64,
+    pub suggest_crossings: u64,
+    pub suggest_follow_ups: u64,
+    pub suggest_held_back: u64,
     pub by_depth: [u64; MAX_TRACKED_ROLLBACK_DEPTH + 1],
 }
 
@@ -641,6 +901,7 @@ pub struct RollbackNet {
     local_handle: i32,
     session_started: bool,
     suggest_seq: u32,
+    suggest_sender: SuggestSenderState,
     next_frame_wall: Instant,
     sim_cfg: NetSimConfig,
     shared_peers: Arc<Mutex<SharedPeers>>,
@@ -701,6 +962,7 @@ impl RollbackNet {
             local_handle: -1,
             session_started: false,
             suggest_seq: 0,
+            suggest_sender: SuggestSenderState::new(SuggestRules::from_env()),
             next_frame_wall: Instant::now(),
             sim_cfg: NetSimConfig::from_env(),
             shared_peers: Arc::new(Mutex::new(SharedPeers {
@@ -1495,12 +1757,14 @@ impl RollbackNet {
             g.connected = true;
         }
         self.connected.store(true, Ordering::Release);
+        self.suggest_sender.reset();
         self.next_frame_wall = Instant::now();
         eprintln!(
-            "[RollbackNet] P{local_slot} GekkoNet session STARTED ({} players, delay={input_delay}f, maxRb={}f, subframe={})",
+            "[RollbackNet] P{local_slot} GekkoNet session STARTED ({} players, delay={input_delay}f, maxRb={}f, subframe={} [{}])",
             ordered_slots.len(),
             self.max_rollback,
-            if self.subframe_enabled { "ON" } else { "OFF" }
+            if self.subframe_enabled { "ON" } else { "OFF" },
+            self.suggest_sender.rules.as_str(),
         );
         Ok(())
     }
@@ -1713,17 +1977,31 @@ impl RollbackNet {
                 let phase = (elapsed.as_secs_f64() / period.as_secs_f64()).clamp(0.0, 0.99);
                 if phase >= 0.05 {
                     let cur = WireInput::from_input(sample_local(phase));
-                    let changed = {
+                    let decision = {
                         let mut io = self.shared_io.lock().unwrap();
-                        if meaningful_change(io.last_known_by_peer, cur) {
+                        let d = self.suggest_sender.evaluate(
+                            target_frame,
+                            io.last_known_by_peer,
+                            cur,
+                            now,
+                        );
+                        if d != SuggestDecision::HoldBack {
                             io.last_known_by_peer = cur;
-                            true
-                        } else {
-                            false
                         }
+                        d
                     };
-                    if changed {
-                        self.send_subframe_suggestion(target_frame, cur);
+                    match decision {
+                        SuggestDecision::Crossing => {
+                            self.stats.suggest_crossings += 1;
+                            self.send_subframe_suggestion(target_frame, cur);
+                        }
+                        SuggestDecision::FollowUp => {
+                            self.stats.suggest_follow_ups += 1;
+                            self.send_subframe_suggestion(target_frame, cur);
+                        }
+                        SuggestDecision::HoldBack => {
+                            self.stats.suggest_held_back += 1;
+                        }
                     }
                 }
             }
@@ -1731,6 +2009,10 @@ impl RollbackNet {
                 break;
             }
             let rem = self.next_frame_wall - now;
+            if rem <= Duration::from_micros(600) {
+                spin_sleep::sleep(rem);
+                break;
+            }
             thread::sleep(rem.min(Duration::from_millis(1)));
         }
     }
@@ -2048,6 +2330,10 @@ impl RollbackNet {
             map.insert(
                 "suggestion_stats".into(),
                 serde_json::json!({
+                    "rules": self.suggest_sender.rules.as_str(),
+                    "crossings": self.stats.suggest_crossings,
+                    "follow_ups": self.stats.suggest_follow_ups,
+                    "held_back": self.stats.suggest_held_back,
                     "received": sugg.received,
                     "stale": sugg.stale,
                     "changed": sugg.changed,
@@ -2100,27 +2386,119 @@ mod tests {
     #[test]
     fn wire_input_meaningful_change_and_judge() {
         let neutral = pack_wire(0, 0, 0);
-        let deadzone_wiggle = pack_wire(0, 12, -15);
-        let tilt_right = pack_wire(0, 60, 0);
-        let smash_right = pack_wire(0, 80, 0);
+        let deadzone_wiggle = pack_wire(0, 7, -15);
+        let walk_slow = pack_wire(0, 8, 0);
+        let turn_or_tilt = pack_wire(0, 20, 0);
+        let walk_mid = pack_wire(0, 26, 0);
+        let dash_or_fsmash = pack_wire(0, 56, 0);
+        let gate_80 = pack_wire(0, 80, 0);
+        let gate_85 = pack_wire(0, 85, 0);
+        let up_b = pack_wire(0, 0, 40);
+        let tap_jump = pack_wire(0, 0, 53);
         let press_a = pack_wire(1 << 7, 0, 0);
 
+        // Deadzone (< 8 on X, < 20 on Y) and above-80 clamp jitter are ignored
         assert!(!meaningful_change(neutral, deadzone_wiggle));
-        assert!(meaningful_change(neutral, tilt_right));
-        assert!(meaningful_change(tilt_right, smash_right));
+        assert!(!meaningful_change(gate_80, gate_85));
+
+        // Exact SSB64 X & Y threshold crossings
+        assert!(meaningful_change(neutral, walk_slow));
+        assert!(meaningful_change(walk_slow, turn_or_tilt));
+        assert!(meaningful_change(turn_or_tilt, walk_mid));
+        assert!(meaningful_change(walk_mid, dash_or_fsmash));
+        assert!(meaningful_change(dash_or_fsmash, gate_80)); // crosses 60 & 62 (WalkFast)
+        assert!(meaningful_change(neutral, up_b));
+        assert!(meaningful_change(up_b, tap_jump));
         assert!(meaningful_change(neutral, press_a));
 
+        // SSB64 50° attack-angle cone crossing: (65, 65) = 45° (Fair/FTilt) -> (65, 78) = 50.2° (Uair/UTilt)
+        // Both axes are already past their highest lines (62 / 53), yet the 50° cone flips!
+        let diag_fair = pack_wire(0, 65, 65);
+        let diag_uair = pack_wire(0, 65, 78);
+        assert!(meaningful_change(diag_fair, diag_uair));
+
+        // SSB64 diagonal Smash DI radius check (x^2 + y^2 >= 53^2 = 2809):
+        // (35, 35) -> r^2 = 2450 (< 2809), (38, 38) -> r^2 = 2888 (>= 2809); neither axis crosses 40!
+        let pre_sdi = pack_wire(0, 35, 35);
+        let active_sdi = pack_wire(0, 38, 38);
+        assert!(meaningful_change(pre_sdi, active_sdi));
+
+        // Calibrated GekkoNet judge costs (3 = wrong button, 1 = wrong SSB64 zone, 0 = ok/helped)
         let p = neutral.data.to_ne_bytes();
-        let s = press_a.data.to_ne_bytes();
-        let r_right = press_a.data.to_ne_bytes();
-        let r_wrong = neutral.data.to_ne_bytes();
+        let s_a = press_a.data.to_ne_bytes();
+        let r_a = press_a.data.to_ne_bytes();
+        let r_n = neutral.data.to_ne_bytes();
         assert_eq!(
-            unsafe { suggestion_worse_cost(p.as_ptr(), s.as_ptr(), r_right.as_ptr()) },
+            unsafe { suggestion_worse_cost(p.as_ptr(), s_a.as_ptr(), r_a.as_ptr()) },
             0
         );
         assert_eq!(
-            unsafe { suggestion_worse_cost(p.as_ptr(), s.as_ptr(), r_wrong.as_ptr()) },
-            100
+            unsafe { suggestion_worse_cost(p.as_ptr(), s_a.as_ptr(), r_n.as_ptr()) },
+            3
+        );
+
+        // Intra-zone stick jitter and 80..85 gate jitter must NEVER incur a judge penalty
+        let p80 = gate_80.data.to_ne_bytes();
+        let s85 = gate_85.data.to_ne_bytes();
+        assert_eq!(
+            unsafe { suggestion_worse_cost(p80.as_ptr(), s85.as_ptr(), p80.as_ptr()) },
+            0
+        );
+
+        // Wrong stick zone (suggested Dash 56 when real stayed neutral) -> cost 1
+        let s_dash = dash_or_fsmash.data.to_ne_bytes();
+        assert_eq!(
+            unsafe { suggestion_worse_cost(p.as_ptr(), s_dash.as_ptr(), r_n.as_ptr()) },
+            1
+        );
+
+        // Suggestion moved partway toward real (prev=0, sugg=26, real=56) -> NOT worse (cost 0)
+        let s_mid = walk_mid.data.to_ne_bytes();
+        assert_eq!(
+            unsafe { suggestion_worse_cost(p.as_ptr(), s_mid.as_ptr(), s_dash.as_ptr()) },
+            0
+        );
+
+        // Follow-up sender rule: holds back pre-crossing noise, sends crossing, throttles follow-ups
+        let t0 = Instant::now();
+        let mut sender = SuggestSenderState::new(SuggestRules::Follow);
+        assert_eq!(
+            sender.evaluate(10, neutral, deadzone_wiggle, t0),
+            SuggestDecision::HoldBack
+        );
+        assert_eq!(
+            sender.evaluate(10, neutral, pack_wire(0, 65, 0), t0),
+            SuggestDecision::Crossing
+        );
+        // Too soon (< 2ms) -> held back
+        assert_eq!(
+            sender.evaluate(
+                10,
+                pack_wire(0, 65, 0),
+                pack_wire(0, 72, 0),
+                t0 + Duration::from_millis(1)
+            ),
+            SuggestDecision::HoldBack
+        );
+        // >= 2ms and stick moved >= 2 units toward ±80 gate -> FollowUp!
+        assert_eq!(
+            sender.evaluate(
+                10,
+                pack_wire(0, 65, 0),
+                pack_wire(0, 75, 0),
+                t0 + Duration::from_millis(3)
+            ),
+            SuggestDecision::FollowUp
+        );
+        // ±1 jitter even after 3ms -> held back
+        assert_eq!(
+            sender.evaluate(
+                10,
+                pack_wire(0, 75, 0),
+                pack_wire(0, 76, 0),
+                t0 + Duration::from_millis(6)
+            ),
+            SuggestDecision::HoldBack
         );
     }
 
