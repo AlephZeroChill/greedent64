@@ -50,6 +50,7 @@ slint = { version = "1.16", default-features = false, features = ["compat-1-2", 
 rfd = {version = "0.18", optional = true }
 dirs = "7.0"
 open = { version = "5.3", optional = true }
+nusb = "0.2"
 sdl3-sys = { version = "0.7", features = ["build-from-source-static"] }
 sdl3-ttf-sys = { version = "0.7", features = ["build-static-vendored", "no-sdlttf-harfbuzz", "no-sdlttf-plutosvg"] }
 

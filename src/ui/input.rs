@@ -13,6 +13,7 @@ pub const UNKNOWN_CONTROLLER_NAME: &str = "Unknown controller";
 pub struct Controllers {
     pub game_controller: *mut sdl3_sys::gamepad::SDL_Gamepad,
     pub joystick: *mut sdl3_sys::joystick::SDL_Joystick,
+    pub gc_adapter_port: Option<(usize, usize)>,
     pub guid: sdl3_sys::guid::SDL_GUID,
     pub last_key_state: u32,
 }
@@ -73,6 +74,7 @@ fn set_axis(
     profile: &ui::config::InputProfile,
     joystick: *mut sdl3_sys::joystick::SDL_Joystick,
     controller: *mut sdl3_sys::gamepad::SDL_Gamepad,
+    gc_snap: Option<&ui::gc_adapter::GcPortSnapshot>,
     keyboard_state: *const bool,
 ) -> (f64, f64) {
     let mut x = 0.0;
@@ -86,6 +88,37 @@ fn set_axis(
     let mut has_deadzone = false;
     for axis in axes {
         for input in profile.inputs[axis].iter() {
+            if let Some(gc) = gc_snap.filter(|g| g.is_connected()) {
+                if !profile.dinput
+                    && let Some(ui::config::InputItem::ControllerAxis(controller_axis)) = input
+                {
+                    let axis_position = gc.gamepad_axis(controller_axis.id);
+                    if axis_position as isize * controller_axis.axis as isize > 0 {
+                        set_axis_value(
+                            &mut x,
+                            &mut y,
+                            axis,
+                            normalize_axis_position(axis_position).abs(),
+                        );
+                        has_deadzone = true;
+                    }
+                    continue;
+                } else if profile.dinput
+                    && let Some(ui::config::InputItem::JoystickAxis(joystick_axis)) = input
+                {
+                    let axis_position = gc.raw_axis(joystick_axis.id);
+                    if axis_position as isize * joystick_axis.axis as isize > 0 {
+                        set_axis_value(
+                            &mut x,
+                            &mut y,
+                            axis,
+                            normalize_axis_position(axis_position).abs(),
+                        );
+                        has_deadzone = true;
+                    }
+                    continue;
+                }
+            }
             if !controller.is_null()
                 && let Some(ui::config::InputItem::ControllerAxis(controller_axis)) = input
             {
@@ -137,7 +170,42 @@ fn is_controller_button_pressed(
     input: &Option<ui::config::InputItem>,
     joystick: *mut sdl3_sys::joystick::SDL_Joystick,
     controller: *mut sdl3_sys::gamepad::SDL_Gamepad,
+    gc_snap: Option<&ui::gc_adapter::GcPortSnapshot>,
+    dinput: bool,
 ) -> bool {
+    if let Some(gc) = gc_snap.filter(|g| g.is_connected()) {
+        if !dinput {
+            if let Some(ui::config::InputItem::ControllerButton(controller_button)) = input
+                && gc.gamepad_button(controller_button.id)
+            {
+                return true;
+            }
+            if let Some(ui::config::InputItem::ControllerAxis(controller_axis)) = input {
+                let axis_position = gc.gamepad_axis(controller_axis.id);
+                if axis_position as isize * controller_axis.axis as isize > 0
+                    && axis_position.saturating_abs() > i16::MAX / 2
+                {
+                    return true;
+                }
+            }
+        } else {
+            if let Some(ui::config::InputItem::JoystickButton(joystick_button)) = input
+                && gc.raw_button(joystick_button.id)
+            {
+                return true;
+            }
+            if let Some(ui::config::InputItem::JoystickAxis(joystick_axis)) = input {
+                let axis_position = gc.raw_axis(joystick_axis.id);
+                if (axis_position as isize * joystick_axis.axis as isize > 0
+                    || joystick_axis.initial_state != 0)
+                    && axis_position.abs_diff(joystick_axis.initial_state) > (u16::MAX / 4)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     if !controller.is_null() {
         if let Some(ui::config::InputItem::ControllerButton(controller_button)) = input
             && unsafe {
@@ -193,6 +261,7 @@ fn set_buttons(
     profile: &ui::config::InputProfile,
     joystick: *mut sdl3_sys::joystick::SDL_Joystick,
     controller: *mut sdl3_sys::gamepad::SDL_Gamepad,
+    gc_snap: Option<&ui::gc_adapter::GcPortSnapshot>,
     keyboard_state: *const bool,
     alt_pressed: bool,
 ) -> u32 {
@@ -205,7 +274,7 @@ fn set_buttons(
             {
                 keys |= 1 << i;
             }
-            if is_controller_button_pressed(input, joystick, controller) {
+            if is_controller_button_pressed(input, joystick, controller, gc_snap, profile.dinput) {
                 keys |= 1 << i;
             }
         }
@@ -214,6 +283,10 @@ fn set_buttons(
 }
 
 pub fn set_rumble(ui: &ui::Ui, channel: usize, rumble: u8) {
+    if let Some((adapter, port)) = ui.input.controllers[channel].gc_adapter_port {
+        ui::gc_adapter::set_rumble(adapter, port, (rumble & 1) != 0);
+        return;
+    }
     let controller = ui.input.controllers[channel].game_controller;
     let joystick = ui.input.controllers[channel].joystick;
     if !controller.is_null() {
@@ -241,9 +314,10 @@ fn hotkey_pressed(
     profile: &ui::config::InputProfile,
     joystick: *mut sdl3_sys::joystick::SDL_Joystick,
     controller: *mut sdl3_sys::gamepad::SDL_Gamepad,
+    gc_snap: Option<&ui::gc_adapter::GcPortSnapshot>,
 ) -> bool {
     for input in profile.inputs[ui::input_profile::HOTKEY].iter() {
-        if is_controller_button_pressed(input, joystick, controller) {
+        if is_controller_button_pressed(input, joystick, controller, gc_snap, profile.dinput) {
             return true;
         }
     }
@@ -265,6 +339,9 @@ pub fn get_controller_names() -> Vec<String> {
             } else {
                 unsafe { std::ffi::CStr::from_ptr(name).to_str().unwrap() }.to_string()
             });
+        }
+        for (name, _path) in ui::gc_adapter::enumerate_ports() {
+            controllers.push(name);
         }
         controllers.insert(0, "None".into());
 
@@ -288,6 +365,9 @@ pub fn get_controller_paths() -> Vec<String> {
             } else {
                 unsafe { std::ffi::CStr::from_ptr(path).to_str().unwrap() }.to_string()
             });
+        }
+        for (_name, path) in ui::gc_adapter::enumerate_ports() {
+            controller_paths.push(path);
         }
         controller_paths.insert(0, String::new());
 
@@ -396,6 +476,9 @@ pub fn get(ui: &mut ui::Ui, channel: usize) -> InputData {
     };
     let controller = ui.input.controllers[channel].game_controller;
     let joystick = ui.input.controllers[channel].joystick;
+    let gc_snap = ui.input.controllers[channel]
+        .gc_adapter_port
+        .and_then(|(adapter, port)| ui::gc_adapter::get_port_state(adapter, port));
 
     let alt_pressed = unsafe {
         // ignore key presses if ALT is pressed
@@ -412,11 +495,18 @@ pub fn get(ui: &mut ui::Ui, channel: usize) -> InputData {
         profile,
         joystick,
         controller,
+        gc_snap.as_ref(),
         ui.input.keyboard_state,
         alt_pressed,
     );
 
-    let (mut x, mut y) = set_axis(profile, joystick, controller, ui.input.keyboard_state);
+    let (mut x, mut y) = set_axis(
+        profile,
+        joystick,
+        controller,
+        gc_snap.as_ref(),
+        ui.input.keyboard_state,
+    );
 
     #[cfg(target_os = "android")]
     {
@@ -438,7 +528,7 @@ pub fn get(ui: &mut ui::Ui, channel: usize) -> InputData {
     let last_key_state = ui.input.controllers[channel].last_key_state;
     ui.input.controllers[channel].last_key_state = keys;
 
-    if hotkey_pressed(profile, joystick, controller) {
+    if hotkey_pressed(profile, joystick, controller, gc_snap.as_ref()) {
         handle_hotkeys(keys, last_key_state);
         InputData {
             data: 0,
@@ -473,6 +563,7 @@ fn joystick_available(joystick_id: sdl3_sys::joystick::SDL_JoystickID) -> bool {
 
 pub fn assign_controller(config: &mut ui::config::Config, controller: i32, port: usize) {
     let joysticks = get_joysticks();
+    let gc_ports = ui::gc_adapter::enumerate_ports();
     if controller < 0 {
         config.input.controller_assignment[port - 1] = None;
     } else if controller < joysticks.len() as i32 {
@@ -493,6 +584,9 @@ pub fn assign_controller(config: &mut ui::config::Config, controller: i32, port:
                 eprintln!("Invalid controller path for controller {controller}");
             }
         }
+    } else if ((controller as usize) - joysticks.len()) < gc_ports.len() {
+        let gc_idx = (controller as usize) - joysticks.len();
+        config.input.controller_assignment[port - 1] = Some(gc_ports[gc_idx].1.clone());
     } else {
         eprintln!("Invalid controller number")
     }
@@ -542,6 +636,12 @@ pub fn init(device: &mut device::Device, _netplay: bool) {
         if let Some(controller_assignment) = &ui.config.input.controller_assignment[i]
             && ui.config.input.controller_enabled[i]
         {
+            if let Some((adapter, port)) = ui::gc_adapter::parse_port_path(controller_assignment) {
+                ui::gc_adapter::ensure_started();
+                ui.input.controllers[i].gc_adapter_port = Some((adapter, port));
+                continue;
+            }
+
             let mut joystick_id = sdl3_sys::everything::SDL_JoystickID(0);
 
             for joystick in get_joysticks().iter() {
@@ -611,6 +711,9 @@ pub fn init(device: &mut device::Device, _netplay: bool) {
 
 pub fn close(ui: &mut ui::Ui) {
     for controller in ui.input.controllers.iter_mut() {
+        if let Some((adapter, port)) = controller.gc_adapter_port.take() {
+            ui::gc_adapter::set_rumble(adapter, port, false);
+        }
         if !controller.joystick.is_null() {
             unsafe { sdl3_sys::joystick::SDL_CloseJoystick(controller.joystick) }
             controller.joystick = std::ptr::null_mut();

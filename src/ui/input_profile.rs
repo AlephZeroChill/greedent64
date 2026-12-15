@@ -34,6 +34,7 @@ pub fn configure_input_profile(
     ui::sdl_init(sdl3_sys::init::SDL_INIT_VIDEO);
     ui::sdl_init(sdl3_sys::init::SDL_INIT_GAMEPAD);
     ui::ttf_init();
+    ui::gc_adapter::ensure_started();
 
     if profile_name == "default" {
         eprintln!("Profile name cannot be default");
@@ -176,6 +177,9 @@ fn draw_profile_screen(
     let mut selected: (usize, usize) = (0, 0);
     let mut auto_advance = dinput && !unsafe { sdl3_sys::keyboard::SDL_HasKeyboard() };
     let mut awaiting_axis_release: Option<i32> = None;
+    let mut awaiting_gc_axis_release: Option<i32> = None;
+    let mut prev_gc_buttons =
+        [[0u16; ui::gc_adapter::PORTS_PER_ADAPTER]; ui::gc_adapter::MAX_ADAPTERS];
 
     let (mut gather, mut gather_timer) = reset_gather(auto_advance);
     loop {
@@ -457,6 +461,18 @@ fn draw_profile_screen(
                 _ => (),
             }
         }
+        if poll_gc_adapter_for_profile(
+            profile,
+            dinput,
+            &mut selected,
+            &mut gather,
+            &mut gather_timer,
+            &mut auto_advance,
+            &mut awaiting_gc_axis_release,
+            &mut prev_gc_buttons,
+        ) {
+            return true;
+        }
         unsafe {
             sdl3_sys::everything::SDL_RenderClear(renderer);
             let ttf_text =
@@ -465,6 +481,192 @@ fn draw_profile_screen(
             sdl3_ttf_sys::ttf::TTF_DestroyText(ttf_text);
             sdl3_sys::render::SDL_RenderPresent(renderer);
         }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_gc_adapter_for_profile(
+    profile: &mut ui::config::InputProfile,
+    dinput: bool,
+    selected: &mut (usize, usize),
+    gather: &mut usize,
+    gather_timer: &mut Option<std::time::Instant>,
+    auto_advance: &mut bool,
+    awaiting_axis_release: &mut Option<i32>,
+    prev_buttons: &mut [[u16; ui::gc_adapter::PORTS_PER_ADAPTER]; ui::gc_adapter::MAX_ADAPTERS],
+) -> bool {
+    const GC_SDL_AXES: [sdl3_sys::gamepad::SDL_GamepadAxis; 6] = [
+        sdl3_sys::gamepad::SDL_GAMEPAD_AXIS_LEFTX,
+        sdl3_sys::gamepad::SDL_GAMEPAD_AXIS_LEFTY,
+        sdl3_sys::gamepad::SDL_GAMEPAD_AXIS_RIGHTX,
+        sdl3_sys::gamepad::SDL_GAMEPAD_AXIS_RIGHTY,
+        sdl3_sys::gamepad::SDL_GAMEPAD_AXIS_LEFT_TRIGGER,
+        sdl3_sys::gamepad::SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,
+    ];
+    const GC_BTN_TO_SDL: [(u16, sdl3_sys::gamepad::SDL_GamepadButton); 12] = [
+        (
+            ui::gc_adapter::BTN_A,
+            sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_SOUTH,
+        ),
+        (
+            ui::gc_adapter::BTN_X,
+            sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_EAST,
+        ),
+        (
+            ui::gc_adapter::BTN_B,
+            sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_WEST,
+        ),
+        (
+            ui::gc_adapter::BTN_Y,
+            sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_NORTH,
+        ),
+        (
+            ui::gc_adapter::BTN_START,
+            sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_START,
+        ),
+        (
+            ui::gc_adapter::BTN_R,
+            sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_RIGHT_STICK,
+        ),
+        (
+            ui::gc_adapter::BTN_L,
+            sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
+        ),
+        (
+            ui::gc_adapter::BTN_Z,
+            sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
+        ),
+        (
+            ui::gc_adapter::BTN_UP,
+            sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_DPAD_UP,
+        ),
+        (
+            ui::gc_adapter::BTN_DOWN,
+            sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+        ),
+        (
+            ui::gc_adapter::BTN_LEFT,
+            sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_DPAD_LEFT,
+        ),
+        (
+            ui::gc_adapter::BTN_RIGHT,
+            sdl3_sys::gamepad::SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
+        ),
+    ];
+
+    let mut held_latched_axis = false;
+    for (adapter, prev_row) in prev_buttons.iter_mut().enumerate() {
+        for (port, prev_mask) in prev_row.iter_mut().enumerate() {
+            let Some(snap) = ui::gc_adapter::get_port_state(adapter, port) else {
+                *prev_mask = 0;
+                continue;
+            };
+            if !snap.is_connected() {
+                *prev_mask = 0;
+                continue;
+            }
+            let cur = snap.status.buttons;
+            let newly_pressed = cur & !*prev_mask;
+            *prev_mask = cur;
+
+            if let Some(latched) = *awaiting_axis_release {
+                let v = if dinput {
+                    snap.raw_axis(latched)
+                } else {
+                    snap.gamepad_axis(latched)
+                };
+                if v.saturating_abs() as i32 >= i16::MAX as i32 / 4 {
+                    held_latched_axis = true;
+                }
+            }
+
+            if *gather == 0 {
+                if (newly_pressed & ui::gc_adapter::BTN_DOWN) != 0 {
+                    move_down(selected);
+                } else if (newly_pressed & ui::gc_adapter::BTN_UP) != 0 {
+                    move_up(selected);
+                } else if (newly_pressed & ui::gc_adapter::BTN_LEFT) != 0 {
+                    move_left(selected);
+                } else if (newly_pressed & ui::gc_adapter::BTN_RIGHT) != 0 {
+                    move_right(selected);
+                } else if (newly_pressed & (ui::gc_adapter::BTN_B | ui::gc_adapter::BTN_Y)) != 0 {
+                    delete_binding(*selected, profile);
+                } else if (newly_pressed & ui::gc_adapter::BTN_A) != 0
+                    && select_or_save(*selected, gather, gather_timer)
+                {
+                    return true;
+                }
+                continue;
+            }
+
+            if newly_pressed != 0 {
+                if dinput {
+                    let bit = newly_pressed.trailing_zeros() as i32;
+                    profile.inputs[selected.0][selected.1] =
+                        Some(ui::config::InputItem::JoystickButton(
+                            ui::config::InputKeyButton { id: bit },
+                        ));
+                    (*gather, *gather_timer) = advance_cursor(selected, auto_advance);
+                    return false;
+                } else if let Some(&(_, sdl_btn)) = GC_BTN_TO_SDL
+                    .iter()
+                    .find(|&&(mask, _)| (newly_pressed & mask) != 0)
+                {
+                    profile.inputs[selected.0][selected.1] = Some(
+                        ui::config::InputItem::ControllerButton(ui::config::InputKeyButton {
+                            id: i32::from(sdl_btn),
+                        }),
+                    );
+                    (*gather, *gather_timer) = advance_cursor(selected, auto_advance);
+                    return false;
+                }
+            }
+
+            if dinput {
+                for axis_id in 0..ui::gc_adapter::RAW_AXIS_COUNT as i32 {
+                    let v = snap.raw_axis(axis_id);
+                    if *awaiting_axis_release != Some(axis_id)
+                        && (v.saturating_abs() as i32) > (i16::MAX as i32 * 3 / 4)
+                    {
+                        profile.inputs[selected.0][selected.1] = Some(
+                            ui::config::InputItem::JoystickAxis(ui::config::InputControllerAxis {
+                                id: axis_id,
+                                axis: v.signum(),
+                                initial_state: 0,
+                            }),
+                        );
+                        *awaiting_axis_release = Some(axis_id);
+                        (*gather, *gather_timer) = advance_cursor(selected, auto_advance);
+                        return false;
+                    }
+                }
+            } else {
+                for axis in GC_SDL_AXES {
+                    let axis_id = i32::from(axis);
+                    let v = snap.gamepad_axis(axis_id);
+                    if *awaiting_axis_release != Some(axis_id)
+                        && (v.saturating_abs() as i32) > (i16::MAX as i32 * 3 / 4)
+                    {
+                        profile.inputs[selected.0][selected.1] =
+                            Some(ui::config::InputItem::ControllerAxis(
+                                ui::config::InputControllerAxis {
+                                    id: axis_id,
+                                    axis: v.signum(),
+                                    initial_state: 0,
+                                },
+                            ));
+                        *awaiting_axis_release = Some(axis_id);
+                        (*gather, *gather_timer) = advance_cursor(selected, auto_advance);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    if !held_latched_axis {
+        *awaiting_axis_release = None;
     }
     false
 }

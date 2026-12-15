@@ -4,6 +4,7 @@ pub mod audio;
 #[cfg(feature = "gui")]
 pub mod cheats;
 pub mod config;
+pub mod gc_adapter;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod input;
@@ -181,6 +182,11 @@ pub fn sdl_hints() {
         );
         let app_id = std::ffi::CString::new(APP_ID).unwrap();
         sdl3_sys::everything::SDL_SetHint(sdl3_sys::everything::SDL_HINT_APP_ID, app_id.as_ptr());
+        #[cfg(not(target_os = "android"))]
+        sdl3_sys::everything::SDL_SetHint(
+            sdl3_sys::hints::SDL_HINT_JOYSTICK_HIDAPI_GAMECUBE,
+            c"0".as_ptr(),
+        );
     }
 }
 
@@ -249,32 +255,7 @@ impl Ui {
         let (vis_tx, vis_rx) = tokio::sync::mpsc::unbounded_channel();
         Ui {
             input: Input {
-                controllers: [
-                    input::Controllers {
-                        game_controller: std::ptr::null_mut(),
-                        joystick: std::ptr::null_mut(),
-                        guid: sdl3_sys::guid::SDL_GUID::default(),
-                        last_key_state: 0,
-                    },
-                    input::Controllers {
-                        game_controller: std::ptr::null_mut(),
-                        joystick: std::ptr::null_mut(),
-                        guid: sdl3_sys::guid::SDL_GUID::default(),
-                        last_key_state: 0,
-                    },
-                    input::Controllers {
-                        game_controller: std::ptr::null_mut(),
-                        joystick: std::ptr::null_mut(),
-                        guid: sdl3_sys::guid::SDL_GUID::default(),
-                        last_key_state: 0,
-                    },
-                    input::Controllers {
-                        game_controller: std::ptr::null_mut(),
-                        joystick: std::ptr::null_mut(),
-                        guid: sdl3_sys::guid::SDL_GUID::default(),
-                        last_key_state: 0,
-                    },
-                ],
+                controllers: std::array::from_fn(|_| input::Controllers::default()),
                 keyboard_state: std::ptr::null_mut(),
             },
             storage: Storage {
