@@ -245,8 +245,8 @@ def_direct_helpers! {
 
 fn hash_imem(imem: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    for chunk in imem.chunks_exact(8) {
-        let w = u64::from_ne_bytes(chunk.try_into().unwrap());
+    for chunk in imem.as_chunks::<8>().0 {
+        let w = u64::from_ne_bytes(*chunk);
         h ^= w;
         h = h.wrapping_mul(0x100000001b3);
     }
@@ -260,7 +260,7 @@ fn is_branch_or_jump(opcode: u32) -> bool {
     match opcode >> 26 {
         0 => matches!(opcode & 0x3F, 8 | 9), // JR, JALR
         1 => matches!((opcode >> 16) & 0x1F, 0 | 1 | 16 | 17), // BLTZ, BGEZ, BLTZAL, BGEZAL
-        2 | 3 | 4 | 5 | 6 | 7 => true, // J, JAL, BEQ, BNE, BLEZ, BGTZ
+        2..=7 => true, // J, JAL, BEQ, BNE, BLEZ, BGTZ
         _ => false,
     }
 }
@@ -325,10 +325,10 @@ fn discover_reachable_blocks(
                 if is_break(ds_op) {
                     break;
                 }
-                if let Some(target) = branch_target(pc, op) {
-                    if leaders.insert(target) {
-                        queue.push_back(target);
-                    }
+                if let Some(target) = branch_target(pc, op)
+                    && leaders.insert(target)
+                {
+                    queue.push_back(target);
                 }
                 // Conditional branches also fall through to pc + 8
                 let unconditional = matches!(op >> 26, 2 | 3)
@@ -368,7 +368,7 @@ impl RspJit {
             symbols.push((name, ptr));
         }
 
-        let mut module = super::create_jit_module(&symbols, "speed", false);
+        let mut module = super::create_jit_module(&symbols, "speed");
         let ptr_ty = module.target_config().pointer_type();
 
         let decl = |m: &mut JITModule, name: &str, params: &[Type], rets: &[Type]| -> FuncId {
@@ -1011,10 +1011,10 @@ impl VprCache {
             (5, self.vccl, h.off_vccl),
         ];
         for (bit, val_opt, off) in special_slots {
-            if (self.acc_dirty & (1u8 << bit)) != 0 {
-                if let Some(v) = val_opt {
-                    fb.ins().store(trusted, v, h.dev_ptr, off);
-                }
+            if (self.acc_dirty & (1u8 << bit)) != 0
+                && let Some(v) = val_opt
+            {
+                fb.ins().store(trusted, v, h.dev_ptr, off);
             }
         }
         self.acc_dirty = 0;
@@ -1942,14 +1942,12 @@ fn emit_rsp_normal_op(
                         regs.write(rd, res);
                     }
                 }
-                43 => {
-                    if rd != 0 {
-                        let a = regs.read(fb, h, rs);
-                        let b = regs.read(fb, h, rt);
-                        let c = fb.ins().icmp(IntCC::UnsignedLessThan, a, b);
-                        let res = fb.ins().uextend(types::I32, c);
-                        regs.write(rd, res);
-                    }
+                43 if rd != 0 => {
+                    let a = regs.read(fb, h, rs);
+                    let b = regs.read(fb, h, rt);
+                    let c = fb.ins().icmp(IntCC::UnsignedLessThan, a, b);
+                    let res = fb.ins().uextend(types::I32, c);
+                    regs.write(rd, res);
                 }
                 _ => {} // reserved = noop on RSP
             }
@@ -2493,7 +2491,7 @@ fn run_verified(device: &mut device::Device) -> u64 {
         device.rsp = post_jit;
 
         let verified = VERIFIED_BURSTS.fetch_add(1, Ordering::Relaxed) + 1;
-        if verified % 1000 == 0 {
+        if verified.is_multiple_of(1000) {
             eprintln!("[RSP-VERIFY] passed {verified} verified bursts ({total} total bursts)");
         }
     }

@@ -48,29 +48,6 @@ pub fn icache_fill(device: &mut device::Device, line_index: usize, phys_address:
     let cache_address = ((device.memory.icache[line_index].tag
         | (device.memory.icache[line_index].index) as u32)
         & 0x1ffffffc) as u64;
-    if cache_address < 0x03f0_0000 {
-        let masked = cache_address as usize & device::rdram::RDRAM_MASK;
-        device::cop0::add_cycles(device, const { 8 * device::rdram::rdram_cycles_per_word(32) });
-        crate::ui::video::check_rdram_read(masked as u32, 32);
-        if masked + 32 <= device.rdram.mem.len() {
-            for i in 0..8 {
-                let off = masked + i * 4;
-                let word = u32::from_ne_bytes(
-                    device.rdram.mem[off..off + 4].try_into().unwrap(),
-                );
-                device.memory.icache[line_index].words[i] = word;
-                device.memory.icache[line_index].instruction[i] =
-                    device::cpu::decode_opcode(device, word);
-            }
-        } else {
-            for i in 0..8 {
-                device.memory.icache[line_index].words[i] = 0;
-                device.memory.icache[line_index].instruction[i] =
-                    device::cpu::decode_opcode(device, 0);
-            }
-        }
-        return;
-    }
     for i in 0..8 {
         device.memory.icache[line_index].words[i as usize] = device.memory.memory_map_read
             [(cache_address >> 16) as usize](
@@ -116,26 +93,6 @@ pub fn dcache_writeback(device: &mut device::Device, line_index: usize) {
         | (device.memory.dcache[line_index].index) as u32)
         & 0x1ffffffc) as u64;
 
-    if cache_address < 0x03f0_0000
-        && device.mi.regs[device::mi::MI_INIT_MODE_REG] & device::mi::MI_INIT_MODE == 0
-    {
-        let masked = cache_address as usize & device::rdram::RDRAM_MASK;
-        device.jit.invalidate_cpu_dcache_line(
-            masked as u64,
-            &device.rdram.mem,
-            &device.memory.dcache[line_index].words,
-        );
-        crate::ui::video::check_rdram_write(masked as u32, 16);
-        if masked + 16 <= device.rdram.mem.len() {
-            for i in 0..4 {
-                let off = masked + i * 4;
-                device.rdram.mem[off..off + 4]
-                    .copy_from_slice(&device.memory.dcache[line_index].words[i].to_ne_bytes());
-            }
-        }
-        return;
-    }
-
     for i in 0..4 {
         device.memory.memory_map_write[(cache_address >> 16) as usize](
             device,
@@ -154,23 +111,6 @@ fn dcache_fill(device: &mut device::Device, line_index: usize, phys_address: u64
     let cache_address = ((device.memory.dcache[line_index].tag
         | (device.memory.dcache[line_index].index) as u32)
         & 0x1ffffffc) as u64;
-
-    if cache_address < 0x03f0_0000 {
-        let masked = cache_address as usize & device::rdram::RDRAM_MASK;
-        device::cop0::add_cycles(device, const { 4 * device::rdram::rdram_cycles_per_word(16) });
-        crate::ui::video::check_rdram_read(masked as u32, 16);
-        if masked + 16 <= device.rdram.mem.len() {
-            for i in 0..4 {
-                let off = masked + i * 4;
-                device.memory.dcache[line_index].words[i] = u32::from_ne_bytes(
-                    device.rdram.mem[off..off + 4].try_into().unwrap(),
-                );
-            }
-        } else {
-            device.memory.dcache[line_index].words = [0; 4];
-        }
-        return;
-    }
 
     for i in 0..4 {
         device.memory.dcache[line_index].words[i as usize] = device.memory.memory_map_read

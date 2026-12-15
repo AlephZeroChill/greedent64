@@ -222,6 +222,6 @@ pub const fn rdram_calculate_cycles(length: u64) -> u64 {
     31 + (length / 3) // https://hcs64.com/dma.html, https://github.com/rasky/n64-systembench
 }
 
-pub const fn rdram_cycles_per_word(access_size: u64) -> u64 {
+const fn rdram_cycles_per_word(access_size: u64) -> u64 {
     rdram_calculate_cycles(access_size) / (access_size / 4)
 }
