@@ -931,6 +931,10 @@ impl RollbackNet {
         Ok(())
     }
 
+    pub fn input_delay(&self) -> u8 {
+        self.shared_peers.lock().unwrap().input_delay
+    }
+
     pub fn set_input_delay(&mut self, delay: u8) {
         let clamped = delay.min(9);
         self.shared_peers.lock().unwrap().input_delay = clamped;
@@ -1922,6 +1926,44 @@ impl RollbackNet {
         let mut g = self.shared_peers.lock().unwrap();
         g.phase = "stopped".to_string();
         g.connected = false;
+    }
+
+    pub fn hud_summary(&self, room_code: Option<&str>) -> Option<String> {
+        if !self.is_configured() {
+            return None;
+        }
+        let g = self.shared_peers.lock().unwrap();
+        let delay = g.input_delay;
+        if !self.is_connected() {
+            if let Some(code) = room_code.filter(|c| !c.is_empty()) {
+                return Some(format!("Room: {code} | Delay: {delay}f | {}", g.phase));
+            }
+            return Some(format!("RB {delay}f | {}", g.phase));
+        }
+
+        let mut max_rtt: Option<u32> = None;
+        if !self.gekko.is_null() {
+            for p in &g.peers {
+                if !p.active || p.is_local || p.gekko_handle < 0 {
+                    continue;
+                }
+                let mut ns = unsafe { std::mem::zeroed::<gekko::GekkoNetworkStats>() };
+                unsafe { gekko::gekko_network_stats(self.gekko, p.gekko_handle, &mut ns) };
+                if ns.avg_ping > 0.0 {
+                    let ping = ns.avg_ping.round() as u32;
+                    max_rtt = Some(max_rtt.map_or(ping, |cur| cur.max(ping)));
+                }
+            }
+        }
+        let rtt_str = max_rtt.map_or_else(|| "--ms".to_string(), |ms| format!("{ms}ms"));
+        let mut text = format!(
+            "RB {delay}f | {rtt_str} | rb:{} (max {}f)",
+            self.stats.rollbacks_triggered, self.stats.max_rollback_depth
+        );
+        if self.stats.desyncs_detected > 0 {
+            text.push_str(&format!(" | DESYNC:{}", self.stats.desyncs_detected));
+        }
+        Some(text)
     }
 
     pub fn build_session_json(&self) -> serde_json::Value {

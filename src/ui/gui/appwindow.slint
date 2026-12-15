@@ -56,6 +56,9 @@ export component AppWindow inherits Window {
     callback netplay_select_rom(string);
     callback netplay_join_session(string, string, string, string);
     callback netplay_close;
+    callback brawlonline_select_rom;
+    callback brawlonline_host_room;
+    callback brawlonline_join_room;
     callback cheats_select_rom_clicked(string);
     callback cheats_clear_clicked;
     callback cheat_toggled(string, string, string, bool);
@@ -118,6 +121,12 @@ export component AppWindow inherits Window {
 
     in-out property show_netplay_wait_session <=> NetplayData.show_wait_session;
     in-out property show_netplay_create_session <=> NetplayData.show_create_session;
+    in-out property bo_rom_path <=> NetplayData.bo_rom_path;
+    in-out property bo_rom_name <=> NetplayData.bo_rom_name;
+    in-out property bo_room_code <=> NetplayData.bo_room_code;
+    in-out property bo_input_delay <=> NetplayData.bo_input_delay;
+    in-out property bo_public <=> NetplayData.bo_public;
+    in-out property bo_status <=> NetplayData.bo_status;
     in-out property show_netplay_join_session <=> NetplayData.show_join_session;
 
     in-out property netplay_game_name <=> NetplayData.game_name;
@@ -276,6 +285,15 @@ export component AppWindow inherits Window {
             }
             netplay_feedback_button_clicked => {
                 netplay_feedback_button_clicked();
+            }
+            brawlonline_select_rom => {
+                brawlonline_select_rom();
+            }
+            brawlonline_host_room => {
+                brawlonline_host_room();
+            }
+            brawlonline_join_room => {
+                brawlonline_join_room();
             }
         }
         if(side-bar.current-item == 2 && show_netplay_wait_session): NetplayWait {

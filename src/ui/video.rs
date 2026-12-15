@@ -418,6 +418,22 @@ pub fn check_callback(device: &mut device::Device) -> (bool, bool) {
         } else if callback.increase_input_delay {
             netplay::change_input_delay(netplay, netplay.input_delay + 1);
         }
+    } else if let Some(rb) = &mut device.rollback {
+        if callback.decrease_input_delay {
+            let next = rb.net.input_delay().saturating_sub(1);
+            rb.net.set_input_delay(next);
+            onscreen_message(
+                &format!("Rollback input delay: {next}f"),
+                ui::video::MESSAGE_LENGTH_MESSAGE_VERY_SHORT,
+            );
+        } else if callback.increase_input_delay {
+            let next = (rb.net.input_delay() + 1).min(9);
+            rb.net.set_input_delay(next);
+            onscreen_message(
+                &format!("Rollback input delay: {next}f"),
+                ui::video::MESSAGE_LENGTH_MESSAGE_VERY_SHORT,
+            );
+        }
     }
     (speed_limiter_toggled, callback.paused)
 }
@@ -465,6 +481,17 @@ pub fn onscreen_message(message: &str, milliseconds: MESSAGE_LENGTH) {
         let c_message = std::ffi::CString::new(message).unwrap();
         rdp_onscreen_message(c_message.as_ptr(), milliseconds)
     };
+}
+
+pub fn set_rollback_hud(message: Option<&str>) {
+    match message {
+        Some(msg) if !msg.is_empty() => {
+            if let Ok(c_msg) = std::ffi::CString::new(msg) {
+                unsafe { rdp_set_rollback_hud(c_msg.as_ptr()) };
+            }
+        }
+        _ => unsafe { rdp_set_rollback_hud(std::ptr::null()) },
+    }
 }
 
 #[cfg(test)]

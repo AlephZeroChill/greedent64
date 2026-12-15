@@ -582,6 +582,7 @@ pub fn app_window(
         settings_window(app, &config);
         controller_window(app, &config);
         local_game_window(app, &config);
+        brawlonline_window(app, &config);
     }
     let lobby_tasks = ui::netplay::netplay_window(app, no_intro_map.clone());
     ui::cheats::cheats_window(app, no_intro_map);
@@ -618,6 +619,184 @@ pub fn app_window(
         });
     }
     retroachievements::shutdown_client();
+}
+
+fn brawlonline_window(app: &AppWindow, config: &ui::config::Config) {
+    if let Some(first_rom) = config.ui.recent_roms.iter().find(|p| rom_exists(p)) {
+        app.set_bo_rom_path(first_rom.into());
+        let decoded = decode_path(first_rom);
+        let name = std::path::Path::new(&decoded)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(first_rom.as_str());
+        app.set_bo_rom_name(name.into());
+    }
+
+    let weak = app.as_weak();
+    app.on_brawlonline_select_rom(move || {
+        let Some(handle) = weak.upgrade() else {
+            return;
+        };
+        let rom_dir = handle.get_rom_dir();
+        let weak2 = weak.clone();
+        tokio::spawn(async move {
+            if let Some(file) = select_rom(rom_dir).await {
+                let path_str = file.to_string_lossy().into_owned();
+                let name_str = file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&path_str)
+                    .to_string();
+                let _ = weak2.upgrade_in_event_loop(move |h| {
+                    h.set_bo_rom_path(path_str.into());
+                    h.set_bo_rom_name(name_str.into());
+                    h.set_bo_status("".into());
+                });
+            }
+        });
+    });
+
+    let launch = |weak: slint::Weak<AppWindow>, is_host: bool| {
+        let Some(handle) = weak.upgrade() else {
+            return;
+        };
+        if handle.get_game_running() {
+            return;
+        }
+        save_settings(&handle);
+        let rom_path = std::path::PathBuf::from(handle.get_bo_rom_path().to_string());
+        let rom_name = handle.get_bo_rom_name().to_string();
+        let room_code = handle.get_bo_room_code().trim().to_string();
+        let delay = handle.get_bo_input_delay().clamp(0, 9) as u8;
+        let is_public = handle.get_bo_public();
+        let overclock = handle.get_overclock_n64_cpu();
+        let disable_expansion_pak = handle.get_disable_expansion_pak();
+
+        if !is_host && room_code.is_empty() {
+            handle.set_bo_status("Enter a room code to join.".into());
+            return;
+        }
+
+        handle.set_bo_status("".into());
+        run_brawlonline_rom(
+            rom_path,
+            rom_name,
+            is_host,
+            room_code,
+            delay,
+            is_public,
+            overclock,
+            disable_expansion_pak,
+            weak,
+        );
+    };
+
+    let weak_host = app.as_weak();
+    app.on_brawlonline_host_room(move || launch(weak_host.clone(), true));
+
+    let weak_join = app.as_weak();
+    app.on_brawlonline_join_room(move || launch(weak_join.clone(), false));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_brawlonline_rom(
+    file_path: std::path::PathBuf,
+    rom_name: String,
+    is_host: bool,
+    room_code: String,
+    delay: u8,
+    is_public: bool,
+    overclock: bool,
+    disable_expansion_pak: bool,
+    weak: slint::Weak<AppWindow>,
+) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (
+            file_path,
+            rom_name,
+            is_host,
+            room_code,
+            delay,
+            is_public,
+            overclock,
+            disable_expansion_pak,
+            weak,
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    tokio::spawn(async move {
+        let _ = weak.upgrade_in_event_loop(move |h| h.set_game_running(true));
+
+        let Some(rom_contents) = device::get_rom_contents(&file_path) else {
+            let _ = weak.upgrade_in_event_loop(move |h| {
+                h.set_bo_status("Failed to read selected ROM.".into());
+                h.set_game_running(false);
+            });
+            return;
+        };
+
+        use sha2::Digest;
+        let sha: [u8; 32] = sha2::Sha256::digest(&rom_contents).into();
+        let rdram_size: u32 = if disable_expansion_pak {
+            0x40_0000
+        } else {
+            0x80_0000
+        };
+        let build_hash =
+            crate::rollback::bridge::compute_content_build_hash(&sha, rdram_size, overclock);
+        let mods_room = if is_host {
+            serde_json::json!({
+                "host": true,
+                "public": is_public,
+                "delay": delay,
+                "controller": "n64",
+                "build": { "hash": build_hash, "name": rom_name },
+            })
+        } else {
+            serde_json::json!({
+                "join": room_code,
+                "delay": delay,
+                "controller": "n64",
+                "build": { "hash": build_hash, "name": rom_name },
+            })
+        };
+
+        let cli_path = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("{}-cli", env!("CARGO_PKG_NAME")));
+        let cmd_path = if cfg!(target_os = "macos") && cli_path.exists() {
+            cli_path
+        } else {
+            std::env::current_exe().unwrap()
+        };
+        let mut command = tokio::process::Command::new(cmd_path);
+        command.args([
+            "--overclock",
+            &overclock.to_string(),
+            "--disable-expansion-pak",
+            &disable_expansion_pak.to_string(),
+            "--mods-room",
+            &mods_room.to_string(),
+            "--input-delay",
+            &delay.to_string(),
+            file_path.to_str().unwrap(),
+        ]);
+
+        let success = command.status().await.is_ok_and(|s| s.success());
+        let _ = weak.upgrade_in_event_loop(move |handle| {
+            if let Some(rom_dir) = file_path.parent().and_then(|p| p.to_str()) {
+                handle.set_rom_dir(rom_dir.into());
+            }
+            if success {
+                update_recent_roms(&handle, file_path);
+            }
+            handle.set_game_running(false);
+        });
+    });
 }
 
 pub fn run_rom(

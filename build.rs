@@ -319,6 +319,7 @@ fn main() {
         .allowlist_function("rdp_load_state")
         .allowlist_function("rdp_idle")
         .allowlist_function("rdp_set_fps")
+        .allowlist_function("rdp_set_rollback_hud")
         .allowlist_function("rdp_set_initial_pipeline_cache")
         .allowlist_function("rdp_get_pipeline_cache_size")
         .allowlist_function("rdp_get_pipeline_cache_data")

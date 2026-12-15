@@ -1,8 +1,8 @@
 // Copyright © SixtyFPS GmbH <info@slint.dev>
 // SPDX-License-Identifier: MIT
 
-import { Button } from "std-widgets.slint";
-import { ActionRow, Divider, Page } from "page.slint";
+import { Button, LineEdit, SpinBox, Switch } from "std-widgets.slint";
+import { ActionRow, Divider, LabelButton, Page } from "page.slint";
 import { State } from "localgame_page.slint";
 
 export global NetplayData {
@@ -21,6 +21,13 @@ export global NetplayData {
     in-out property <bool> show_wait_session;
     in-out property <bool> show_create_session;
     in-out property <bool> show_join_session;
+
+    in-out property <string> bo_rom_path;
+    in-out property <string> bo_rom_name;
+    in-out property <string> bo_room_code;
+    in-out property <int> bo_input_delay: 2;
+    in-out property <bool> bo_public: true;
+    in-out property <string> bo_status;
 }
 
 export component Netplay inherits Page {
@@ -28,6 +35,9 @@ export component Netplay inherits Page {
     callback join_session_button_clicked;
     callback netplay_discord_button_clicked;
     callback netplay_feedback_button_clicked;
+    callback brawlonline_select_rom;
+    callback brawlonline_host_room;
+    callback brawlonline_join_room;
     title: @tr("Netplay");
     content-max-width: 440px;
 
@@ -50,6 +60,86 @@ export component Netplay inherits Page {
                 clicked => {
                     join_session_button_clicked();
                 }
+            }
+        }
+
+        if !State.is_android: Divider {}
+
+        if !State.is_android: VerticalLayout {
+            spacing: 8px;
+
+            Text {
+                text: @tr("BrawlOnline Rollback (GekkoNet)");
+                font-weight: 600;
+                font-size: 14px;
+            }
+
+            ActionRow {
+                LabelButton {
+                    enabled: !State.game_running;
+                    label: NetplayData.bo_rom_name == "" ? @tr("Select ROM") : NetplayData.bo_rom_name;
+                    clicked => {
+                        brawlonline_select_rom();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: @tr("Input Delay:");
+                        vertical-alignment: center;
+                    }
+                    SpinBox {
+                        enabled: !State.game_running;
+                        minimum: 0;
+                        maximum: 9;
+                        value <=> NetplayData.bo_input_delay;
+                    }
+                }
+
+                Switch {
+                    enabled: !State.game_running;
+                    text: @tr("Public");
+                    checked <=> NetplayData.bo_public;
+                }
+            }
+
+            ActionRow {
+                Button {
+                    enabled: !State.game_running && NetplayData.bo_rom_path != "";
+                    text: @tr("Host Rollback Room");
+                    clicked => {
+                        brawlonline_host_room();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                LineEdit {
+                    enabled: !State.game_running;
+                    placeholder-text: @tr("Room Code");
+                    text <=> NetplayData.bo_room_code;
+                }
+
+                Button {
+                    enabled: !State.game_running && NetplayData.bo_rom_path != "" && NetplayData.bo_room_code != "";
+                    text: @tr("Join Rollback Room");
+                    clicked => {
+                        brawlonline_join_room();
+                    }
+                }
+            }
+
+            if NetplayData.bo_status != "": Text {
+                text: NetplayData.bo_status;
+                wrap: word-wrap;
             }
         }
 

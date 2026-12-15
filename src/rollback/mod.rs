@@ -447,6 +447,7 @@ pub struct RollbackEngine {
     pending_ops: VecDeque<AdvanceOp>,
     active_op: Option<AdvanceOp>,
     last_resim_start: Option<Instant>,
+    last_hud_text: String,
     self_test: Option<LocalSelfTest>,
 }
 
@@ -540,6 +541,7 @@ impl RollbackEngine {
             pending_ops: VecDeque::with_capacity(16),
             active_op: None,
             last_resim_start: None,
+            last_hud_text: String::new(),
             self_test,
         }))
     }
@@ -569,12 +571,33 @@ impl RollbackEngine {
 
     pub fn shutdown(&mut self) {
         self.set_resimulating(false);
+        if !self.last_hud_text.is_empty() {
+            self.last_hud_text.clear();
+            ui::video::set_rollback_hud(None);
+        }
         self.net.stop_session();
         if let Some(b) = self.bridge.as_mut() {
             b.shutdown();
         }
         if let Some(h) = self.harness.as_mut() {
             h.shutdown();
+        }
+    }
+
+    fn update_hud(&mut self) {
+        // Refresh HUD every ~30 live frames (0.5s) and only upload a new Vulkan texture when text changes.
+        if !self.boot_frame.is_multiple_of(30) && !self.last_hud_text.is_empty() {
+            return;
+        }
+        let code = self.bridge.as_ref().map(|b| b.room_code());
+        let next = self.net.hud_summary(code.as_deref()).unwrap_or_default();
+        if next != self.last_hud_text {
+            if next.is_empty() {
+                ui::video::set_rollback_hud(None);
+            } else {
+                ui::video::set_rollback_hud(Some(&next));
+            }
+            self.last_hud_text = next;
         }
     }
 
@@ -839,6 +862,7 @@ pub fn on_frame_boundary(device: &mut device::Device) {
     // Live frame boundary reached.
     rb.boot_frame += 1;
     rb.publish_snapshots();
+    rb.update_hud();
 
     // Harness pause / frame_advance gate
     if rb.harness.is_some() {

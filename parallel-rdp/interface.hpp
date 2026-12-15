@@ -86,6 +86,7 @@ typedef struct {
 } RdpTimingState;
 
 void rdp_set_fps(uint32_t fps, uint32_t vis);
+void rdp_set_rollback_hud(const char *message);
 void rdp_set_initial_pipeline_cache(const uint8_t *data, size_t size);
 size_t rdp_get_pipeline_cache_size();
 bool rdp_get_pipeline_cache_data(uint8_t *data, size_t size);

@@ -276,6 +276,7 @@ static bool display_challenge_indicator;
 
 static bool display_fps;
 static Vulkan::ImageHandle fps_image;
+static Vulkan::ImageHandle rollback_hud_image;
 static std::vector<uint8_t> g_initial_pipeline_cache;
 
 static std::queue<JoystickEvent> joystick_events;
@@ -650,6 +651,7 @@ bool rdp_init(void *_window, GFX_INFO _gfx_info, const void *font,
   achievement_challenge_indicator_image = Vulkan::ImageHandle();
   achievement_progress_indicator_image = Vulkan::ImageHandle();
   fps_image = Vulkan::ImageHandle();
+  rollback_hud_image = Vulkan::ImageHandle();
   display_fps = false;
 
   return true;
@@ -665,6 +667,7 @@ void rdp_close() {
   achievement_challenge_indicator_image = Vulkan::ImageHandle();
   achievement_progress_indicator_image = Vulkan::ImageHandle();
   fps_image = Vulkan::ImageHandle();
+  rollback_hud_image = Vulkan::ImageHandle();
 
   if (message_font) {
     TTF_CloseFont(message_font);
@@ -753,6 +756,17 @@ static void draw_fps(CommandBufferHandle cmd, VkViewport vp) {
   vp.y = vp.y + vp.height - fps_image->get_height();
   vp.height = fps_image->get_height();
   vp.width = fps_image->get_width();
+  cmd->set_viewport(vp);
+
+  cmd->draw(3);
+}
+
+static void draw_rollback_hud(CommandBufferHandle cmd, VkViewport vp) {
+  cmd->set_texture(0, 0, rollback_hud_image->get_view(),
+                   Vulkan::StockSampler::NearestClamp);
+  vp.x = vp.x + vp.width - rollback_hud_image->get_width();
+  vp.height = rollback_hud_image->get_height();
+  vp.width = rollback_hud_image->get_width();
   cmd->set_viewport(vp);
 
   cmd->draw(3);
@@ -877,6 +891,9 @@ static void render_frame(Vulkan::Device &device) {
 
     if (messages.empty() && display_fps && fps_image) {
       draw_fps(cmd, vp);
+    }
+    if (rollback_hud_image) {
+      draw_rollback_hud(cmd, vp);
     }
 
     cmd->end_render_pass();
@@ -1373,7 +1390,8 @@ void rdp_set_rollback_hud(const char *message) {
     return;
   }
   if (!message || message[0] == '\0') {
-    } else {
+    rollback_hud_image = Vulkan::ImageHandle();
+  } else {
     rollback_hud_image = create_message_image(
         wsi->get_device(), 0, achievement_challenge_indicator_font, message);
   }

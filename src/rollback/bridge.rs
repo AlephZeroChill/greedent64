@@ -346,6 +346,10 @@ impl BrawlOnlineBridge {
         self.quit_requested.swap(false, Ordering::AcqRel)
     }
 
+    pub fn room_code(&self) -> String {
+        self.state.lock().unwrap().room_code.clone()
+    }
+
     pub fn handle_mods_request(
         &self,
         args: &serde_json::Map<String, serde_json::Value>,
