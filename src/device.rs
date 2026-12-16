@@ -81,6 +81,14 @@ pub fn run_game(
         .rollback
         .as_ref()
         .is_some_and(|r| r.is_netplay_mode());
+    let rollback_isolated = device
+        .rollback
+        .as_ref()
+        .is_some_and(|r| r.isolates_local_state());
+    if rollback_isolated {
+        device.ui.config.input.transfer_pak = [false; 4];
+        device.ui.config.input.emulate_vru = false;
+    }
     ui::video::init(device, netplay_config.is_some() || rollback_netplay);
     ui::audio::init(device);
     ui::input::init(device, netplay_config.is_some() || rollback_netplay);
@@ -103,11 +111,12 @@ pub fn run_game(
     init_rng_rtc(device, game_settings.rng_seed);
 
     // must be after video init
-    let (discord_watch_tx, discord_handle) = if ra_config.enabled && device.netplay.is_none() {
-        retroachievements::load_game(rom_contents, rom_contents.len(), ra_config.rich_presence)
-    } else {
-        (None, None)
-    };
+    let (discord_watch_tx, discord_handle) =
+        if ra_config.enabled && device.netplay.is_none() && !rollback_isolated {
+            retroachievements::load_game(rom_contents, rom_contents.len(), ra_config.rich_presence)
+        } else {
+            (None, None)
+        };
 
     mi::init(device);
     pif::init(device);
@@ -122,10 +131,14 @@ pub fn run_game(
     vi::init(device);
 
     ui::storage::init(&mut device.ui, &device.cart.rom);
-    ui::storage::load_saves(&mut device.ui, &mut device.netplay, device.cart.cic_seed);
+    if rollback_isolated {
+        ui::storage::load_rollback_save(&mut device.ui);
+    } else {
+        ui::storage::load_saves(&mut device.ui, &mut device.netplay, device.cart.cic_seed);
+    }
     ui::storage::format_saves(device);
 
-    if !retroachievements::get_hardcore() {
+    if !retroachievements::get_hardcore() && !rollback_isolated {
         cheats::init(
             device,
             &ui::storage::get_game_crc(rom_contents),
@@ -137,7 +150,7 @@ pub fn run_game(
 
     retroachievements::unload_game(discord_watch_tx, discord_handle);
 
-    if !rollback_netplay {
+    if !rollback_isolated {
         ui::storage::write_saves(device);
     }
 

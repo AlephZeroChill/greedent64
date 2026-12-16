@@ -550,6 +550,12 @@ impl RollbackEngine {
         self.net.is_configured() || self.bridge.is_some()
     }
 
+    /// True when local cartridge saves, cheats, Transfer Pak, VRU, and RA must be isolated
+    /// from disk so all rollback peers boot into an identical deterministic machine state.
+    pub fn isolates_local_state(&self) -> bool {
+        self.is_netplay_mode() || self.harness.is_some()
+    }
+
     pub fn save_frame(&mut self, device: &mut device::Device, frame: i32) -> (u64, u64, u64) {
         self.store.save_frame(device, frame)
     }

@@ -258,6 +258,26 @@ pub fn init(ui: &mut ui::Ui, rom: &[u8]) {
     ));
 }
 
+/// Deterministic save initialization for rollback netplay sessions: starts from clean formatted
+/// cartridge saves (never loading a peer's local `.sra`/`.eep`/`.fla` from disk) unless an
+/// explicit shared SRAM file is supplied via `GREEDENT64_ROLLBACK_SAVE`.
+pub fn load_rollback_save(ui: &mut ui::Ui) {
+    if let Ok(path) = std::env::var("GREEDENT64_ROLLBACK_SAVE")
+        .or_else(|_| std::env::var("GOPHER64_ROLLBACK_SAVE"))
+        && !path.is_empty()
+    {
+        match std::fs::read(&path) {
+            Ok(data) if !data.is_empty() => {
+                ui.storage.saves.sram.data = data;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("[Rollback] Failed to read GREEDENT64_ROLLBACK_SAVE '{path}': {e}");
+            }
+        }
+    }
+}
+
 pub fn load_saves(ui: &mut ui::Ui, netplay: &mut Option<netplay::Netplay>, cic_seed: u8) {
     if netplay.is_none() || netplay.as_ref().unwrap().player_number == 0 {
         let eep = std::fs::read(&ui.storage.paths.eep_file_path);
@@ -449,6 +469,21 @@ fn writeback_sdcard(device: &mut device::Device) {
 }
 
 pub fn write_saves(device: &mut device::Device) {
+    if device
+        .rollback
+        .as_ref()
+        .is_some_and(|r| r.isolates_local_state())
+    {
+        // Rollback sessions keep saves strictly in-memory so mid-match SRAM writes never spawn
+        // disk I/O or clobber local single-player save files.
+        device.ui.storage.saves.eeprom.write_pending = false;
+        device.ui.storage.saves.sram.write_pending = false;
+        device.ui.storage.saves.flash.write_pending = false;
+        device.ui.storage.saves.mempak.write_pending = false;
+        device.ui.storage.saves.sdcard.write_pending = false;
+        device.ui.storage.saves.romsave.write_pending = false;
+        return;
+    }
     if device.netplay.is_none() || device.netplay.as_ref().unwrap().player_number == 0 {
         if device.ui.storage.saves.write_to_disk {
             if device.ui.storage.saves.eeprom.write_pending {
