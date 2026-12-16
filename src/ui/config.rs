@@ -70,6 +70,10 @@ pub struct Emulation {
     pub disable_expansion_pak: bool,
     pub usb: bool,
     pub rewind: bool,
+    #[serde(default)]
+    pub game_preset: String,
+    #[serde(default)]
+    pub audio_enhancements: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -215,6 +219,8 @@ impl Config {
                 disable_expansion_pak: false,
                 usb: false,
                 rewind: false,
+                game_preset: String::new(),
+                audio_enhancements: false,
             },
             ui: Ui {
                 theme: 0,

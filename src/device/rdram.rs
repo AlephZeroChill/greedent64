@@ -21,6 +21,11 @@ pub const RDRAM_MASK: usize = 0xFFFFFF;
 pub struct Rdram {
     pub mem: Vec<u8>,
     pub size: u32,
+    /// Optional RMG-K `extraRam` bytes past 8 MiB (e.g. `0x11000` for 32-voice Smash Remix audio).
+    /// When non-zero, `mem` is backed by a 16 MiB power-of-2 buffer so the CPU JIT fast path
+    /// works unchanged, while `size`, `osMemSize`, and Parallel-RDP stay at 8 MiB.
+    #[serde(default)]
+    pub extra_ram: u32,
     pub regs: [[u32; RDRAM_REGS_COUNT]; 4],
 }
 
@@ -29,9 +34,15 @@ impl Rdram {
     /// (and keeps its address, which the RDP holds) when the sizes match.
     pub fn clone_state_from(&mut self, other: &Rdram) {
         // Destructure so adding a field to Rdram forces this to be updated.
-        let Rdram { mem, size, regs } = other;
+        let Rdram {
+            mem,
+            size,
+            extra_ram,
+            regs,
+        } = other;
         self.mem.clone_from(mem);
         self.size = *size;
+        self.extra_ram = *extra_ram;
         self.regs = *regs;
     }
 }
@@ -70,7 +81,9 @@ pub fn read_mem(
     );
     let masked_address = address as usize & RDRAM_MASK;
 
-    ui::video::check_rdram_read(masked_address as u32, 4);
+    if masked_address < device.rdram.size as usize {
+        ui::video::check_rdram_read(masked_address as u32, 4);
+    }
 
     u32::from_ne_bytes(
         device
@@ -86,7 +99,9 @@ pub fn read_mem(
 pub fn write_mem(device: &mut device::Device, address: u64, value: u32, mask: u32) {
     let masked_address = address as usize & RDRAM_MASK;
 
-    ui::video::check_rdram_write(masked_address as u32, 4);
+    if masked_address < device.rdram.size as usize {
+        ui::video::check_rdram_write(masked_address as u32, 4);
+    }
 
     let old_data = u32::from_ne_bytes(
         device
@@ -133,7 +148,12 @@ pub fn write_mem_repeat(device: &mut device::Device, address: u64, value: u32, m
         + 1) as usize;
     let masked_address = address as usize & RDRAM_MASK;
 
-    ui::video::check_rdram_write(masked_address as u32, length.next_multiple_of(4) as u32);
+    if masked_address < device.rdram.size as usize {
+        let clamped_len = length
+            .next_multiple_of(4)
+            .min(device.rdram.size as usize - masked_address);
+        ui::video::check_rdram_write(masked_address as u32, clamped_len as u32);
+    }
     device
         .jit
         .invalidate_cpu_range(masked_address as u32, length.next_multiple_of(4) as u32);
@@ -193,12 +213,19 @@ pub fn write_regs(device: &mut device::Device, address: u64, value: u32, mask: u
 }
 
 pub fn init(device: &mut device::Device) {
+    // When RMG-K `extraRam` is enabled (past 8 MiB, e.g. 0x11000 for 32-voice audio),
+    // back RDRAM with a 16 MiB power-of-2 allocation so the CPU JIT fast-path
+    // `range_mask = !(rdram_len - 1)` remains exact while `osMemSize` and Parallel-RDP
+    // continue seeing standard 8 MiB (`device.rdram.size`).
+    let backing_size = if device.rdram.extra_ram > 0 {
+        0x1000000usize
+    } else {
+        device.rdram.size as usize
+    };
     let alignment = 64 * 1024;
-    let layout =
-        Layout::from_size_align(device.rdram.size as usize, alignment).expect("Invalid layout");
+    let layout = Layout::from_size_align(backing_size, alignment).expect("Invalid layout");
     let ptr = unsafe { alloc_zeroed(layout) };
-    device.rdram.mem =
-        unsafe { Vec::from_raw_parts(ptr, device.rdram.size as usize, device.rdram.size as usize) };
+    device.rdram.mem = unsafe { Vec::from_raw_parts(ptr, backing_size, backing_size) };
 
     retroachievements::set_rdram(device.rdram.mem.as_ptr(), device.rdram.size as usize);
 

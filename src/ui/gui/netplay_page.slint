@@ -1,7 +1,7 @@
 // Copyright © SixtyFPS GmbH <info@slint.dev>
 // SPDX-License-Identifier: MIT
 
-import { Button, LineEdit, SpinBox, Switch } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, SpinBox, Switch } from "std-widgets.slint";
 import { ActionRow, Divider, LabelButton, Page } from "page.slint";
 import { State } from "localgame_page.slint";
 
@@ -107,6 +107,27 @@ export component Netplay inherits Page {
                     text: @tr("Public");
                     checked <=> NetplayData.bo_public;
                 }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    text: @tr("Preset:");
+                    vertical-alignment: center;
+                }
+
+                ComboBox {
+                    enabled: !State.game_running;
+                    model: [@tr("Default"), @tr("Remix Tournament"), @tr("Vanilla Tournament")];
+                    current-index <=> State.game_preset_index;
+                }
+            }
+
+            Switch {
+                enabled: !State.game_running;
+                text: @tr("32-Voice Audio Enhancements");
+                checked <=> State.audio_enhancements;
             }
 
             ActionRow {

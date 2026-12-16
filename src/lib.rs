@@ -2,6 +2,7 @@
 
 mod cheats;
 mod device;
+pub mod game_options;
 mod jit;
 mod netplay;
 mod retroachievements;
@@ -190,6 +191,29 @@ pub struct Args {
         help = "Mute host audio output while keeping guest audio deterministic"
     )]
     pub mute_audio: bool,
+    #[arg(
+        long = "game-preset",
+        value_name = "PRESET_ID",
+        help = "Apply an in-memory RMG-K GameOptions preset (e.g. remix-tournament, vanilla-tournament)"
+    )]
+    pub game_preset: Option<String>,
+    #[arg(
+        long = "game-option",
+        value_name = "OPTION_ID",
+        help = "Apply an in-memory RMG-K GameOptions patch option (repeatable, e.g. audio-enhancements)"
+    )]
+    pub game_option: Vec<String>,
+    #[arg(
+        long = "stage-list",
+        value_name = "PRESET_OR_CODE",
+        help = "Stage list preset id (e.g. competitive, dream-land) or RMG-K Crockford base32 share code"
+    )]
+    pub stage_list: Option<String>,
+    #[arg(
+        long = "list-game-options",
+        help = "Print available RMG-K GameOptions presets and options for the given ROM and exit"
+    )]
+    pub list_game_options: bool,
 }
 
 #[cfg(feature = "gui")]
@@ -224,12 +248,29 @@ pub fn run(args: Args, arg_count: usize) -> std::io::Result<()> {
 
     if let Some(game) = args.game {
         let file_path = std::path::Path::new(&game).to_path_buf();
-        let Some(rom_contents) = device::get_rom_contents(&file_path) else {
+        let Some(mut rom_contents) = device::get_rom_contents(&file_path) else {
             return Err(Error::other(format!(
                 "Could not read ROM file: {}",
                 file_path.display()
             )));
         };
+
+        if args.list_game_options {
+            let md5 = game_options::md5_hex_upper(&rom_contents);
+            if let Some(pack) = game_options::find_pack_for_rom(&rom_contents) {
+                print!("{}", pack.format_listing());
+            } else {
+                println!("No GameOptions pack matches this ROM (MD5 {md5}).");
+            }
+            return Ok(());
+        }
+
+        let game_options_selection = game_options::GameOptionsSelection {
+            preset: args.game_preset,
+            options: args.game_option,
+            stage_list: args.stage_list,
+        }
+        .resolve_with_env();
 
         let cheats = if let Some(cheats_file) = args.cheats {
             if let Ok(data) = std::fs::read(cheats_file)
@@ -289,6 +330,29 @@ pub fn run(args: Args, arg_count: usize) -> std::io::Result<()> {
             .disable_expansion_pak
             .unwrap_or(device.ui.config.emulation.disable_expansion_pak);
 
+        let player_count = infer_player_count(
+            args.machine_session.as_deref(),
+            args.netplay_number_of_players,
+            &device.ui.config.input.controller_enabled,
+        );
+        let applied_game_options = game_options::apply_game_options(
+            &mut rom_contents,
+            &game_options_selection,
+            player_count,
+        )
+        .map_err(|e| Error::other(format!("GameOptions error: {e}")))?;
+        let mut blank_save = false;
+        if let Some(applied) = &applied_game_options {
+            if applied.extra_ram > 0 && disable_expansion_pak {
+                return Err(Error::other(
+                    "GameOptions extraRam requires Expansion Pak (disable_expansion_pak cannot be enabled)",
+                ));
+            }
+            device.rdram.extra_ram = applied.extra_ram;
+            blank_save = applied.requires_blank_save;
+            eprintln!("[game-options] applied {}", applied.summary_line());
+        }
+
         let rdram_size = if disable_expansion_pak {
             0x400000
         } else {
@@ -310,7 +374,7 @@ pub fn run(args: Args, arg_count: usize) -> std::io::Result<()> {
         device.rollback = rollback::RollbackEngine::from_config(
             &rollback_cfg,
             &rom_contents,
-            rdram_size,
+            rdram_size.saturating_add(device.rdram.extra_ram),
             overclock,
         );
 
@@ -398,6 +462,8 @@ pub fn run(args: Args, arg_count: usize) -> std::io::Result<()> {
                 cheats,
                 load_savestate_slot: args.load_state,
                 rng_seed: args.rng_seed,
+                blank_save,
+                game_options: game_options_selection,
             },
             ra_config,
             netplay_config,
@@ -486,6 +552,35 @@ pub fn run(args: Args, arg_count: usize) -> std::io::Result<()> {
 
     ui::sdl_close();
     Ok(())
+}
+
+fn infer_player_count(
+    machine_session_json: Option<&str>,
+    netplay_players: Option<usize>,
+    controller_enabled: &[bool; 4],
+) -> usize {
+    if let Some(json) = machine_session_json
+        .map(str::to_string)
+        .or_else(|| std::env::var("PPR_MACHINE_SESSION").ok())
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&json)
+    {
+        if let Some(peers) = val.get("peers").and_then(|p| p.as_array())
+            && !peers.is_empty()
+        {
+            return (peers.len() + 1).min(4);
+        }
+        if let Some(players) = val.get("players").and_then(|p| p.as_array())
+            && !players.is_empty()
+        {
+            return players.len().min(4);
+        }
+    }
+    if let Some(n) = netplay_players
+        && n > 0
+    {
+        return n;
+    }
+    controller_enabled.iter().filter(|&&e| e).count().max(1)
 }
 
 #[cfg(target_os = "android")]

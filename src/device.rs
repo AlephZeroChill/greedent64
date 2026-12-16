@@ -72,7 +72,7 @@ pub fn run_game(
         device.rollback = crate::rollback::RollbackEngine::from_config(
             &crate::rollback::RollbackLaunchConfig::default(),
             rom_contents,
-            device.rdram.size,
+            device.rdram.size.saturating_add(device.rdram.extra_ram),
             device.cpu.overclock,
         );
     }
@@ -133,7 +133,7 @@ pub fn run_game(
     ui::storage::init(&mut device.ui, &device.cart.rom);
     if rollback_isolated {
         ui::storage::load_rollback_save(&mut device.ui);
-    } else {
+    } else if !game_settings.blank_save {
         ui::storage::load_saves(&mut device.ui, &mut device.netplay, device.cart.cic_seed);
     }
     ui::storage::format_saves(device);
@@ -150,7 +150,7 @@ pub fn run_game(
 
     retroachievements::unload_game(discord_watch_tx, discord_handle);
 
-    if !rollback_isolated {
+    if !rollback_isolated && !game_settings.blank_save {
         ui::storage::write_saves(device);
     }
 
@@ -502,6 +502,7 @@ impl Device {
             rdram: rdram::Rdram {
                 mem: vec![],
                 size: 0x800000,
+                extra_ram: 0,
                 regs: [[0; rdram::RDRAM_REGS_COUNT]; 4],
             },
             rsp: rsp_interface::Rsp {

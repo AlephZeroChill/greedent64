@@ -1,7 +1,7 @@
 // Copyright © SixtyFPS GmbH <info@slint.dev>
 // SPDX-License-Identifier: MIT
 
-import { Button, GroupBox } from "std-widgets.slint";
+import { Button, ComboBox, GroupBox, Switch } from "std-widgets.slint";
 import { ActionRow, LabelButton, Page } from "page.slint";
 import { AboutData, NewVersionButton } from "about_page.slint";
 
@@ -9,6 +9,8 @@ export global State {
     in-out property <bool> game_running;
     in-out property <bool> is_android;
     in-out property <[{ a: string, b: string }]> recent_roms;
+    in-out property <int> game_preset_index: 0;
+    in-out property <bool> audio_enhancements: false;
 }
 
 export component LocalGame inherits Page {
@@ -32,6 +34,35 @@ export component LocalGame inherits Page {
             text: @tr("Open Saves Folder");
             clicked => {
                 saves_folder_button_clicked();
+            }
+        }
+    }
+
+    if !State.is_android: GroupBox {
+        title: @tr("Game Options (RMG-K Packs)");
+
+        VerticalLayout {
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    text: @tr("Preset:");
+                    vertical-alignment: center;
+                }
+
+                ComboBox {
+                    enabled: !State.game_running;
+                    model: [@tr("Default"), @tr("Remix Tournament"), @tr("Vanilla Tournament")];
+                    current-index <=> State.game_preset_index;
+                }
+            }
+
+            Switch {
+                enabled: !State.game_running;
+                text: @tr("32-Voice Audio Enhancements");
+                checked <=> State.audio_enhancements;
             }
         }
     }

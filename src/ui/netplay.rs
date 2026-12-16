@@ -533,6 +533,8 @@ fn create_session(
                                     cheats: serde_json::from_str(cheats).unwrap(),
                                     load_savestate_slot: None,
                                     rng_seed: None,
+                                    blank_save: false,
+                                    game_options: Default::default(),
                                 },
                                 &handle,
                             );
@@ -862,6 +864,8 @@ fn setup_wait_window(
                                             cheats: game_settings.cheats,
                                             load_savestate_slot: None,
                                             rng_seed: None,
+                                            blank_save: false,
+                                            game_options: Default::default(),
                                         },
                                         Some(ui::gui::NetplayDevice {
                                             server_addr: server_addresses.game.clone(),
@@ -978,6 +982,8 @@ fn setup_join_window(
                                     cheats: serde_json::from_str(cheats).unwrap(),
                                     load_savestate_slot: None,
                                     rng_seed: None,
+                                    blank_save: false,
+                                    game_options: Default::default(),
                                 },
                                 &handle,
                             );

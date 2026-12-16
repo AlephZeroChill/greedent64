@@ -20,8 +20,9 @@ use cranelift_module::default_libcall_names;
 pub mod cpu;
 pub mod rsp;
 
-/// Number of 4 KiB RDRAM pages tracked by the CPU JIT (8 MiB / 4 KiB = 2048).
-pub const CPU_JIT_PAGES: usize = 2048;
+/// Number of 4 KiB RDRAM pages tracked by the CPU JIT (16 MiB / 4 KiB = 4096,
+/// covering standard 8 MiB N64 RDRAM plus RMG-K `extraRam` above 0x8080_0000).
+pub const CPU_JIT_PAGES: usize = 4096;
 pub const CPU_JIT_PAGE_WORDS: usize = CPU_JIT_PAGES / 64;
 
 /// Inline RDRAM code/dirty page tracking owned by [`JitState`].
