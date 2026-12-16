@@ -5,7 +5,8 @@ use crate::{device, ui};
 const X_AXIS_SHIFT: usize = 16;
 const Y_AXIS_SHIFT: usize = 24;
 
-const MAX_AXIS_VALUE: f64 = 85.0;
+const DEFAULT_MAX_AXIS_VALUE: f64 = 85.0;
+const DIAGONAL_RATIO: f64 = 70.0 / DEFAULT_MAX_AXIS_VALUE;
 
 pub const UNKNOWN_CONTROLLER_NAME: &str = "Unknown controller";
 
@@ -24,8 +25,21 @@ pub struct InputData {
     pub pak_change_pressed: bool,
 }
 
-fn bound_axis(x: &mut f64, y: &mut f64) {
-    let radius = f64::sqrt(70.0 * 70.0 + 70.0 * 70.0); // this is roughly the maximum diagonal distance of the controller
+fn effective_stick_range(profile: &ui::config::InputProfile) -> f64 {
+    let r = if profile.stick_range <= 0 {
+        ui::input_profile::STICK_RANGE_DEFAULT
+    } else {
+        profile.stick_range.clamp(
+            ui::input_profile::STICK_RANGE_MIN,
+            ui::input_profile::STICK_RANGE_MAX,
+        )
+    };
+    r as f64
+}
+
+fn bound_axis(x: &mut f64, y: &mut f64, max_axis: f64) {
+    let diag = max_axis * DIAGONAL_RATIO;
+    let radius = f64::sqrt(diag * diag + diag * diag); // OEM N64 octagonal diagonal bound
 
     // Calculate the distance from the origin (0, 0)
     let distance = f64::sqrt((*x) * (*x) + (*y) * (*y));
@@ -36,10 +50,12 @@ fn bound_axis(x: &mut f64, y: &mut f64) {
         *x *= scale_factor;
         *y *= scale_factor;
     }
+    *x = x.clamp(-127.0, 127.0);
+    *y = y.clamp(-127.0, 127.0);
 }
 
-fn apply_deadzone(x: &mut f64, y: &mut f64, deadzone: i32) {
-    let axis_deadzone = MAX_AXIS_VALUE * (deadzone as f64 / 100.0);
+fn apply_deadzone(x: &mut f64, y: &mut f64, deadzone: i32, max_axis: f64) {
+    let axis_deadzone = max_axis * (deadzone.clamp(0, 99) as f64 / 100.0);
 
     // Calculate the distance from the origin (0, 0)
     let distance = f64::sqrt((*x) * (*x) + (*y) * (*y));
@@ -50,14 +66,13 @@ fn apply_deadzone(x: &mut f64, y: &mut f64, deadzone: i32) {
         return;
     }
 
-    let new_distance =
-        (distance - axis_deadzone) * MAX_AXIS_VALUE / (MAX_AXIS_VALUE - axis_deadzone);
+    let new_distance = (distance - axis_deadzone) * max_axis / (max_axis - axis_deadzone);
     *x = *x / distance * new_distance;
     *y = *y / distance * new_distance;
 }
 
-fn normalize_axis_position(axis_position: i16) -> f64 {
-    axis_position as f64 * MAX_AXIS_VALUE / i16::MAX as f64
+fn normalize_axis_position(axis_position: i16, max_axis: f64) -> f64 {
+    axis_position as f64 * max_axis / i16::MAX as f64
 }
 
 fn set_axis_value(x: &mut f64, y: &mut f64, axis: usize, magnitude: f64) {
@@ -76,6 +91,7 @@ fn set_axis(
     controller: *mut sdl3_sys::gamepad::SDL_Gamepad,
     gc_snap: Option<&ui::gc_adapter::GcPortSnapshot>,
     keyboard_state: *const bool,
+    max_axis: f64,
 ) -> (f64, f64) {
     let mut x = 0.0;
     let mut y = 0.0;
@@ -98,7 +114,7 @@ fn set_axis(
                             &mut x,
                             &mut y,
                             axis,
-                            normalize_axis_position(axis_position).abs(),
+                            normalize_axis_position(axis_position, max_axis).abs(),
                         );
                         has_deadzone = true;
                     }
@@ -112,7 +128,7 @@ fn set_axis(
                             &mut x,
                             &mut y,
                             axis,
-                            normalize_axis_position(axis_position).abs(),
+                            normalize_axis_position(axis_position, max_axis).abs(),
                         );
                         has_deadzone = true;
                     }
@@ -133,7 +149,7 @@ fn set_axis(
                         &mut x,
                         &mut y,
                         axis,
-                        normalize_axis_position(axis_position).abs(),
+                        normalize_axis_position(axis_position, max_axis).abs(),
                     );
                     has_deadzone = true;
                 }
@@ -147,21 +163,21 @@ fn set_axis(
                         &mut x,
                         &mut y,
                         axis,
-                        normalize_axis_position(axis_position).abs(),
+                        normalize_axis_position(axis_position, max_axis).abs(),
                     );
                     has_deadzone = true;
                 }
             } else if let Some(ui::config::InputItem::Key(key)) = input
                 && unsafe { *keyboard_state.offset(key.id as isize) }
             {
-                set_axis_value(&mut x, &mut y, axis, MAX_AXIS_VALUE);
+                set_axis_value(&mut x, &mut y, axis, max_axis);
             }
         }
     }
 
     y = y.neg();
     if has_deadzone {
-        apply_deadzone(&mut x, &mut y, profile.deadzone);
+        apply_deadzone(&mut x, &mut y, profile.deadzone, max_axis);
     }
     (x, y)
 }
@@ -500,12 +516,14 @@ pub fn get(ui: &mut ui::Ui, channel: usize) -> InputData {
         alt_pressed,
     );
 
+    let max_axis = effective_stick_range(profile);
     let (mut x, mut y) = set_axis(
         profile,
         joystick,
         controller,
         gc_snap.as_ref(),
         ui.input.keyboard_state,
+        max_axis,
     );
 
     #[cfg(target_os = "android")]
@@ -515,12 +533,12 @@ pub fn get(ui: &mut ui::Ui, channel: usize) -> InputData {
             && joystick.is_null()
             && let Ok(touch_overlay) = ui::android::TOUCH_OVERLAY.lock()
         {
-            x = normalize_axis_position(touch_overlay.x);
-            y = normalize_axis_position(touch_overlay.y);
+            x = normalize_axis_position(touch_overlay.x, max_axis);
+            y = normalize_axis_position(touch_overlay.y, max_axis);
             keys = touch_overlay.buttons;
         }
     }
-    bound_axis(&mut x, &mut y);
+    bound_axis(&mut x, &mut y, max_axis);
 
     keys |= (x.round() as i8 as u8 as u32) << X_AXIS_SHIFT;
     keys |= (y.round() as i8 as u8 as u32) << Y_AXIS_SHIFT;

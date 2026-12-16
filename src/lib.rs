@@ -61,6 +61,12 @@ pub struct Args {
     pub deadzone: Option<i32>,
     #[arg(
         long,
+        value_name = "N64_AXIS_UNITS",
+        help = "Used along with --configure-input-profile to set the analog stick range in N64 axis units (50-100, default 85)"
+    )]
+    pub stick_range: Option<i32>,
+    #[arg(
+        long,
         value_name = "PROFILE_NAME",
         help = "Must also specify --port. Used to bind a previously created profile to a port"
     )]
@@ -426,6 +432,8 @@ pub fn run(args: Args, arg_count: usize) -> std::io::Result<()> {
                 profile,
                 args.use_dinput,
                 args.deadzone.unwrap_or(ui::input_profile::DEADZONE_DEFAULT),
+                args.stick_range
+                    .unwrap_or(ui::input_profile::STICK_RANGE_DEFAULT),
             );
 
             ui::sdl_close();

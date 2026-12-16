@@ -28,11 +28,17 @@ pub enum InputItem {
     JoystickAxis(InputControllerAxis),
 }
 
+fn default_stick_range() -> i32 {
+    ui::input_profile::STICK_RANGE_DEFAULT
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct InputProfile {
     pub inputs: [[Option<InputItem>; 2]; ui::input_profile::PROFILE_SIZE],
     pub dinput: bool,
     pub deadzone: i32,
+    #[serde(default = "default_stick_range")]
+    pub stick_range: i32,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]

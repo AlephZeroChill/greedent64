@@ -345,6 +345,7 @@ fn controller_window(app: &AppWindow, config: &ui::config::Config) {
     app.on_input_profile_button_clicked(move || {
         let handle = weak_app.unwrap();
         handle.set_input_deadzone(ui::input_profile::DEADZONE_DEFAULT as f32);
+        handle.set_input_stick_range(ui::input_profile::STICK_RANGE_DEFAULT as f32);
         handle.set_input_profile_name("".into());
         handle.set_input_profile_index(-1);
         handle.set_input_dinput(false);
@@ -360,6 +361,7 @@ fn controller_window(app: &AppWindow, config: &ui::config::Config) {
         let config = ui::config::Config::load();
         if let Some(profile) = config.input.input_profiles.get(name.as_str()) {
             handle.set_input_deadzone(profile.deadzone as f32);
+            handle.set_input_stick_range(profile.stick_range as f32);
             handle.set_input_dinput(profile.dinput);
         }
         index as i32
@@ -386,6 +388,7 @@ fn controller_window(app: &AppWindow, config: &ui::config::Config) {
         }
         handle.set_input_profile_name("".into());
         handle.set_input_deadzone(ui::input_profile::DEADZONE_DEFAULT as f32);
+        handle.set_input_stick_range(ui::input_profile::STICK_RANGE_DEFAULT as f32);
         handle.set_input_dinput(false);
         update_input_profiles(&handle, &config);
     });
@@ -396,10 +399,14 @@ fn controller_window(app: &AppWindow, config: &ui::config::Config) {
         let profile_name = handle.get_input_profile_name();
         let dinput = handle.get_input_dinput();
         let deadzone = handle.get_input_deadzone() as i32;
+        let stick_range = (handle.get_input_stick_range().round() as i32).clamp(
+            ui::input_profile::STICK_RANGE_MIN,
+            ui::input_profile::STICK_RANGE_MAX,
+        );
         handle.set_show_input_profile(false);
 
         #[cfg(target_os = "android")]
-        ui::android::spawn_configure_input_profile(profile_name, dinput, deadzone);
+        ui::android::spawn_configure_input_profile(profile_name, dinput, deadzone, stick_range);
 
         #[cfg(not(target_os = "android"))]
         {
@@ -421,6 +428,8 @@ fn controller_window(app: &AppWindow, config: &ui::config::Config) {
                     &format!("--configure-input-profile={profile_name}"),
                     "--deadzone",
                     &deadzone.to_string(),
+                    "--stick-range",
+                    &stick_range.to_string(),
                 ]);
                 if dinput {
                     command.arg("--use-dinput");

@@ -22,6 +22,9 @@ pub const HOTKEY: usize = 18;
 pub const PROFILE_SIZE: usize = 19;
 
 pub const DEADZONE_DEFAULT: i32 = 5;
+pub const STICK_RANGE_MIN: i32 = 50;
+pub const STICK_RANGE_MAX: i32 = 100;
+pub const STICK_RANGE_DEFAULT: i32 = 85;
 
 const GATHER_TIME: usize = 5;
 
@@ -30,6 +33,7 @@ pub fn configure_input_profile(
     profile_name: String,
     dinput: bool,
     deadzone: i32,
+    stick_range: i32,
 ) {
     ui::sdl_init(sdl3_sys::init::SDL_INIT_VIDEO);
     ui::sdl_init(sdl3_sys::init::SDL_INIT_GAMEPAD);
@@ -45,6 +49,7 @@ pub fn configure_input_profile(
         return;
     }
 
+    let stick_range = stick_range.clamp(STICK_RANGE_MIN, STICK_RANGE_MAX);
     let mut profile = if let Some(profile) = config.input.input_profiles.get(&profile_name) {
         profile.clone()
     } else {
@@ -52,6 +57,7 @@ pub fn configure_input_profile(
             inputs: [const { [None, None] }; PROFILE_SIZE],
             dinput,
             deadzone,
+            stick_range,
         }
     };
 
@@ -113,6 +119,7 @@ pub fn configure_input_profile(
     if draw_profile_screen(window, renderer, text_engine, font, &mut profile, dinput) {
         profile.deadzone = deadzone;
         profile.dinput = dinput;
+        profile.stick_range = stick_range;
         config.input.input_profiles.insert(profile_name, profile);
     }
 
@@ -1147,6 +1154,7 @@ pub fn get_default_profile() -> ui::config::InputProfile {
         inputs,
         dinput: false,
         deadzone: DEADZONE_DEFAULT,
+        stick_range: STICK_RANGE_DEFAULT,
     }
 }
 
@@ -1225,5 +1233,11 @@ mod tests {
         ));
         // L_TRIG controller slot cleared so L trigger doesn't double-fire taunt
         assert!(p.inputs[L_TRIG][1].is_none());
+        assert_eq!(p.stick_range, STICK_RANGE_DEFAULT);
+        // Backwards-compatible deserialization when older config.json omits `stick_range`
+        let mut val = serde_json::to_value(&p).unwrap();
+        val.as_object_mut().unwrap().remove("stick_range");
+        let loaded: ui::config::InputProfile = serde_json::from_value(val).unwrap();
+        assert_eq!(loaded.stick_range, STICK_RANGE_DEFAULT);
     }
 }
