@@ -852,10 +852,8 @@ fn try_run_shadow_gfx_task(device: &mut device::Device) -> bool {
     }
 
     if crate::rollback::is_resimulating(device) {
-        if let Some(rb) = &mut device.rollback
-            && let Some(cs) = &mut rb.camera_smooth
-        {
-            cs.note_hidden_gfx(&device.rdram.mem);
+        if let Some(rb) = &mut device.rollback {
+            rb.on_hidden_gfx_task(&device.rdram.mem);
         }
     } else {
         // Snapshot mutable RSP/RDP/MI/CPU-event state before shadow LLE GFX run.
@@ -871,13 +869,10 @@ fn try_run_shadow_gfx_task(device: &mut device::Device) -> bool {
         device.rsp.in_shadow_gfx = true;
         device.rsp.shadow_rdram_undo.clear();
 
-        if let Some(rb) = &mut device.rollback
-            && let Some(cs) = &mut rb.camera_smooth
-        {
-            let data_ptr = u32::from_be_bytes(device.rsp.mem[0xFF0..0xFF4].try_into().unwrap());
-            cs.prepare_shown_gfx(
+        if let Some(rb) = &mut device.rollback {
+            rb.on_shown_gfx_task(
+                &device.rsp.mem,
                 &mut device.rdram.mem,
-                data_ptr,
                 &mut device.rsp.shadow_rdram_undo,
             );
         }

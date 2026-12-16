@@ -534,7 +534,6 @@ fn create_session(
                                     load_savestate_slot: None,
                                     rng_seed: None,
                                     blank_save: false,
-                                    game_options: Default::default(),
                                 },
                                 &handle,
                             );
@@ -865,7 +864,6 @@ fn setup_wait_window(
                                             load_savestate_slot: None,
                                             rng_seed: None,
                                             blank_save: false,
-                                            game_options: Default::default(),
                                         },
                                         Some(ui::gui::NetplayDevice {
                                             server_addr: server_addresses.game.clone(),
@@ -983,7 +981,6 @@ fn setup_join_window(
                                     load_savestate_slot: None,
                                     rng_seed: None,
                                     blank_save: false,
-                                    game_options: Default::default(),
                                 },
                                 &handle,
                             );

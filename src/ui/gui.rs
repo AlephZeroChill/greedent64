@@ -67,62 +67,48 @@ pub fn open_uri(path: impl AsRef<std::ffi::OsStr>) {
     }
 }
 
-fn game_preset_id_from_index(idx: i32) -> Option<String> {
-    match idx {
-        1 => Some("remix-tournament".to_string()),
-        2 => Some("vanilla-tournament".to_string()),
-        _ => None,
+fn selected_game_preset_id(app: &AppWindow) -> Option<String> {
+    let idx = app.get_game_preset_index();
+    if idx <= 0 {
+        return None;
     }
-}
-
-fn game_preset_index_from_id(id: &str) -> i32 {
-    match id {
-        "remix-tournament" => 1,
-        "vanilla-tournament" => 2,
-        _ => 0,
+    let id = app.get_game_preset_ids().row_data(idx as usize)?;
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
     }
 }
 
 fn gui_game_options(app: &AppWindow) -> crate::game_options::GameOptionsSelection {
     let mut options = Vec::new();
-    if app.get_audio_enhancements() {
-        options.push("audio-enhancements".to_string());
+    let extra_id = app.get_game_extra_option_id();
+    if app.get_game_extra_option_enabled() && !extra_id.is_empty() {
+        options.push(extra_id.to_string());
     }
     crate::game_options::GameOptionsSelection {
-        preset: game_preset_id_from_index(app.get_game_preset_index()),
+        preset: selected_game_preset_id(app),
         options,
         stage_list: None,
     }
 }
 
-fn filter_selection_for_rom(
-    rom_contents: &[u8],
+fn append_game_options_args(
+    command: &mut tokio::process::Command,
     selection: &crate::game_options::GameOptionsSelection,
-) -> Option<crate::game_options::GameOptionsSelection> {
+) {
     if selection.is_empty() {
-        return None;
+        return;
     }
-    let pack = crate::game_options::find_pack_for_rom(rom_contents)?;
-    let preset = selection
-        .preset
-        .as_ref()
-        .filter(|id| pack.find_preset(id).is_some())
-        .cloned();
-    let options: Vec<String> = selection
-        .options
-        .iter()
-        .filter(|id| pack.find_option(id).is_some())
-        .cloned()
-        .collect();
-    let filtered = crate::game_options::GameOptionsSelection {
-        preset,
-        options,
-        stage_list: selection.stage_list.clone(),
-    };
-    if filtered.is_empty() {
-        None
-    } else {
-        Some(filtered)
+    command.arg("--game-options-optional");
+    if let Some(preset) = &selection.preset {
+        command.args(["--game-preset", preset]);
+    }
+    for opt in &selection.options {
+        command.args(["--game-option", opt]);
+    }
+    if let Some(sl) = &selection.stage_list {
+        command.args(["--stage-list", sl]);
     }
 }
 
@@ -134,7 +120,7 @@ fn run_with_path(weak: slint::Weak<AppWindow>, path: std::path::PathBuf) {
         }
         save_settings(&handle);
 
-        run_rom(
+        run_rom_with_options(
             path,
             ui::GameSettings {
                 overclock: handle.get_overclock_n64_cpu(),
@@ -143,8 +129,8 @@ fn run_with_path(weak: slint::Weak<AppWindow>, path: std::path::PathBuf) {
                 load_savestate_slot: None,
                 rng_seed: None,
                 blank_save: false,
-                game_options: gui_game_options(&handle),
             },
+            gui_game_options(&handle),
             None,
             weak2,
         );
@@ -252,8 +238,33 @@ fn settings_window(app: &AppWindow, config: &ui::config::Config) {
     app.set_disable_expansion_pak(config.emulation.disable_expansion_pak);
     app.set_emulate_usb(config.emulation.usb);
     app.set_rewind(config.emulation.rewind);
-    app.set_game_preset_index(game_preset_index_from_id(&config.emulation.game_preset));
-    app.set_audio_enhancements(config.emulation.audio_enhancements);
+    let catalog = crate::game_options::build_catalog();
+    let mut preset_labels: Vec<slint::SharedString> = vec!["Default".into()];
+    let mut preset_ids: Vec<slint::SharedString> = vec!["".into()];
+    let mut preset_idx = 0i32;
+    for (i, (id, label)) in catalog.presets.iter().enumerate() {
+        preset_labels.push(label.as_str().into());
+        preset_ids.push(id.as_str().into());
+        if id == &config.emulation.game_preset {
+            preset_idx = (i + 1) as i32;
+        }
+    }
+    app.set_game_preset_labels(slint::ModelRc::from(std::rc::Rc::new(
+        slint::VecModel::from(preset_labels),
+    )));
+    app.set_game_preset_ids(slint::ModelRc::from(std::rc::Rc::new(
+        slint::VecModel::from(preset_ids),
+    )));
+    app.set_game_preset_index(preset_idx);
+    if let Some((opt_id, opt_label)) = catalog.extra_options.first() {
+        app.set_game_extra_option_id(opt_id.as_str().into());
+        app.set_game_extra_option_label(opt_label.as_str().into());
+        app.set_game_extra_option_enabled(config.emulation.audio_enhancements);
+    } else {
+        app.set_game_extra_option_id("".into());
+        app.set_game_extra_option_label("".into());
+        app.set_game_extra_option_enabled(false);
+    }
     let combobox_value = match config.video.upscale {
         1 => 0,
         2 => 1,
@@ -569,9 +580,8 @@ pub fn save_settings(app: &AppWindow) {
     config.emulation.disable_expansion_pak = app.get_disable_expansion_pak();
     config.emulation.usb = app.get_emulate_usb();
     config.emulation.rewind = app.get_rewind();
-    config.emulation.game_preset =
-        game_preset_id_from_index(app.get_game_preset_index()).unwrap_or_default();
-    config.emulation.audio_enhancements = app.get_audio_enhancements();
+    config.emulation.game_preset = selected_game_preset_id(app).unwrap_or_default();
+    config.emulation.audio_enhancements = app.get_game_extra_option_enabled();
     let upscale_values = [1, 2, 4, 8];
     config.video.upscale = upscale_values[app.get_resolution() as usize];
 
@@ -808,68 +818,22 @@ fn run_brawlonline_rom(
     tokio::spawn(async move {
         let _ = weak.upgrade_in_event_loop(move |h| h.set_game_running(true));
 
-        let Some(mut rom_contents) = device::get_rom_contents(&file_path) else {
-            let _ = weak.upgrade_in_event_loop(move |h| {
-                h.set_bo_status("Failed to read selected ROM.".into());
-                h.set_game_running(false);
-            });
-            return;
-        };
-
-        let active_options = filter_selection_for_rom(&rom_contents, &game_options);
-        let mut extra_ram = 0u32;
-        if let Some(sel) = &active_options {
-            match crate::game_options::apply_game_options(&mut rom_contents, sel, 2) {
-                Ok(Some(applied)) => {
-                    if applied.extra_ram > 0 && disable_expansion_pak {
-                        let _ = weak.upgrade_in_event_loop(move |h| {
-                            h.set_bo_status(
-                                "32-Voice Audio requires Expansion Pak enabled.".into(),
-                            );
-                            h.set_game_running(false);
-                        });
-                        return;
-                    }
-                    extra_ram = applied.extra_ram;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    let msg = format!("GameOptions error: {e}");
-                    let _ = weak.upgrade_in_event_loop(move |h| {
-                        h.set_bo_status(msg.into());
-                        h.set_game_running(false);
-                    });
-                    return;
-                }
-            }
-        }
-
-        use sha2::Digest;
-        let sha: [u8; 32] = sha2::Sha256::digest(&rom_contents).into();
-        let rdram_size: u32 = if disable_expansion_pak {
-            0x40_0000
-        } else {
-            0x80_0000
-        };
-        let build_hash = crate::rollback::bridge::compute_content_build_hash(
-            &sha,
-            rdram_size.saturating_add(extra_ram),
-            overclock,
-        );
+        // Leave `build.hash` omitted so the child computes it once from the
+        // in-memory GameOptions-patched ROM + `extraRam`, avoiding a duplicate 64 MB read.
         let mods_room = if is_host {
             serde_json::json!({
                 "host": true,
                 "public": is_public,
                 "delay": delay,
                 "controller": "n64",
-                "build": { "hash": build_hash, "name": rom_name },
+                "build": { "name": rom_name },
             })
         } else {
             serde_json::json!({
                 "join": room_code,
                 "delay": delay,
                 "controller": "n64",
-                "build": { "hash": build_hash, "name": rom_name },
+                "build": { "name": rom_name },
             })
         };
 
@@ -894,17 +858,7 @@ fn run_brawlonline_rom(
             "--input-delay",
             &delay.to_string(),
         ]);
-        if let Some(sel) = &active_options {
-            if let Some(preset) = &sel.preset {
-                command.args(["--game-preset", preset]);
-            }
-            for opt in &sel.options {
-                command.args(["--game-option", opt]);
-            }
-            if let Some(sl) = &sel.stage_list {
-                command.args(["--stage-list", sl]);
-            }
-        }
+        append_game_options_args(&mut command, &game_options);
         command.arg(file_path.to_str().unwrap());
 
         let success = command.status().await.is_ok_and(|s| s.success());
@@ -914,6 +868,8 @@ fn run_brawlonline_rom(
             }
             if success {
                 update_recent_roms(&handle, file_path);
+            } else {
+                handle.set_bo_status("Rollback session exited with an error.".into());
             }
             handle.set_game_running(false);
         });
@@ -926,8 +882,27 @@ pub fn run_rom(
     netplay: Option<NetplayDevice>,
     weak: slint::Weak<AppWindow>,
 ) {
+    run_rom_with_options(
+        file_path,
+        game_settings,
+        crate::game_options::GameOptionsSelection::default(),
+        netplay,
+        weak,
+    );
+}
+
+fn run_rom_with_options(
+    file_path: std::path::PathBuf,
+    game_settings: ui::GameSettings,
+    game_options: crate::game_options::GameOptionsSelection,
+    netplay: Option<NetplayDevice>,
+    weak: slint::Weak<AppWindow>,
+) {
     #[cfg(target_os = "android")]
-    ui::android::run_rom(file_path, game_settings, netplay, weak);
+    {
+        let _ = game_options;
+        ui::android::run_rom(file_path, game_settings, netplay, weak);
+    }
 
     #[cfg(not(target_os = "android"))]
     tokio::spawn(async move {
@@ -951,20 +926,8 @@ pub fn run_rom(
             "--disable-expansion-pak",
             &game_settings.disable_expansion_pak.to_string(),
         ]);
-        if netplay.is_none()
-            && !game_settings.game_options.is_empty()
-            && let Some(rom_contents) = device::get_rom_contents(&file_path)
-            && let Some(sel) = filter_selection_for_rom(&rom_contents, &game_settings.game_options)
-        {
-            if let Some(preset) = &sel.preset {
-                command.args(["--game-preset", preset]);
-            }
-            for opt in &sel.options {
-                command.args(["--game-option", opt]);
-            }
-            if let Some(sl) = &sel.stage_list {
-                command.args(["--stage-list", sl]);
-            }
+        if netplay.is_none() {
+            append_game_options_args(&mut command, &game_options);
         }
         let cheats_path = ui::get_dirs().cache_dir.join("cheats.json");
         if let Some(netplay_device) = netplay {
@@ -1158,7 +1121,7 @@ fn open_rom(app: &AppWindow) {
     let weak = app.as_weak();
     tokio::spawn(async move {
         if let Some(file) = select_rom.await {
-            run_rom(
+            run_rom_with_options(
                 file,
                 ui::GameSettings {
                     overclock,
@@ -1167,8 +1130,8 @@ fn open_rom(app: &AppWindow) {
                     load_savestate_slot: None,
                     rng_seed: None,
                     blank_save: false,
-                    game_options,
                 },
+                game_options,
                 None,
                 weak,
             );

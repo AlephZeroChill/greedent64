@@ -109,7 +109,7 @@ export component Netplay inherits Page {
                 }
             }
 
-            HorizontalLayout {
+            if State.game_preset_labels.length > 1: HorizontalLayout {
                 spacing: 8px;
 
                 Text {
@@ -119,15 +119,15 @@ export component Netplay inherits Page {
 
                 ComboBox {
                     enabled: !State.game_running;
-                    model: [@tr("Default"), @tr("Remix Tournament"), @tr("Vanilla Tournament")];
+                    model: State.game_preset_labels;
                     current-index <=> State.game_preset_index;
                 }
             }
 
-            Switch {
+            if State.game_extra_option_id != "": Switch {
                 enabled: !State.game_running;
-                text: @tr("32-Voice Audio Enhancements");
-                checked <=> State.audio_enhancements;
+                text: State.game_extra_option_label;
+                checked <=> State.game_extra_option_enabled;
             }
 
             ActionRow {

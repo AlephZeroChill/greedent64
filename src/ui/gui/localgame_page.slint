@@ -9,8 +9,12 @@ export global State {
     in-out property <bool> game_running;
     in-out property <bool> is_android;
     in-out property <[{ a: string, b: string }]> recent_roms;
+    in-out property <[string]> game_preset_labels: [@tr("Default")];
+    in-out property <[string]> game_preset_ids: [""];
     in-out property <int> game_preset_index: 0;
-    in-out property <bool> audio_enhancements: false;
+    in-out property <string> game_extra_option_id: "";
+    in-out property <string> game_extra_option_label: "";
+    in-out property <bool> game_extra_option_enabled: false;
 }
 
 export component LocalGame inherits Page {
@@ -38,8 +42,8 @@ export component LocalGame inherits Page {
         }
     }
 
-    if !State.is_android: GroupBox {
-        title: @tr("Game Options (RMG-K Packs)");
+    if !State.is_android && State.game_preset_labels.length > 1: GroupBox {
+        title: @tr("Game Options");
 
         VerticalLayout {
             spacing: 8px;
@@ -54,15 +58,15 @@ export component LocalGame inherits Page {
 
                 ComboBox {
                     enabled: !State.game_running;
-                    model: [@tr("Default"), @tr("Remix Tournament"), @tr("Vanilla Tournament")];
+                    model: State.game_preset_labels;
                     current-index <=> State.game_preset_index;
                 }
             }
 
-            Switch {
+            if State.game_extra_option_id != "": Switch {
                 enabled: !State.game_running;
-                text: @tr("32-Voice Audio Enhancements");
-                checked <=> State.audio_enhancements;
+                text: State.game_extra_option_label;
+                checked <=> State.game_extra_option_enabled;
             }
         }
     }

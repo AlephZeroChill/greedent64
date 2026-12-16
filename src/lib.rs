@@ -214,6 +214,8 @@ pub struct Args {
         help = "Print available RMG-K GameOptions presets and options for the given ROM and exit"
     )]
     pub list_game_options: bool,
+    #[arg(long = "game-options-optional", hide = true)]
+    pub game_options_optional: bool,
 }
 
 #[cfg(feature = "gui")]
@@ -335,11 +337,19 @@ pub fn run(args: Args, arg_count: usize) -> std::io::Result<()> {
             args.netplay_number_of_players,
             &device.ui.config.input.controller_enabled,
         );
-        let applied_game_options = game_options::apply_game_options(
-            &mut rom_contents,
-            &game_options_selection,
-            player_count,
-        )
+        let applied_game_options = if args.game_options_optional {
+            game_options::apply_game_options_optional(
+                &mut rom_contents,
+                &game_options_selection,
+                player_count,
+            )
+        } else {
+            game_options::apply_game_options(
+                &mut rom_contents,
+                &game_options_selection,
+                player_count,
+            )
+        }
         .map_err(|e| Error::other(format!("GameOptions error: {e}")))?;
         let mut blank_save = false;
         if let Some(applied) = &applied_game_options {
@@ -463,7 +473,6 @@ pub fn run(args: Args, arg_count: usize) -> std::io::Result<()> {
                 load_savestate_slot: args.load_state,
                 rng_seed: args.rng_seed,
                 blank_save,
-                game_options: game_options_selection,
             },
             ra_config,
             netplay_config,

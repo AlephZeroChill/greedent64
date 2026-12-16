@@ -296,21 +296,22 @@ impl RollbackStateStore {
     /// Capture a full lightweight snapshot (`RdramDeltaTracker` + `CoreSnapshot`) for `frame`.
     /// Returns `(snap_id, ram_hash, core_hash)`.
     pub fn save_frame(&mut self, device: &mut device::Device, frame: i32) -> (u64, u64, u64) {
+        let active_rdram = device.rdram.active_slice();
         device
             .rsp
             .shadow_aud_overlay
-            .sync_cpu_writes(&device.jit.cpu_tracking.rdram_dirty, &device.rdram.mem);
+            .sync_cpu_writes(&device.jit.cpu_tracking.rdram_dirty, active_rdram);
         let (snap_id, ram_hash) = if !self.mem.is_armed() {
             self.core_snaps.clear();
             self.mem.init(
                 frame,
-                &device.rdram.mem,
+                active_rdram,
                 &mut device.jit.cpu_tracking.rdram_dirty,
             )
         } else {
             let (id, hash, prof) = self.mem.snapshot(
                 frame,
-                &device.rdram.mem,
+                active_rdram,
                 &mut device.jit.cpu_tracking.rdram_dirty,
             );
             self.timings.record_snapshot(prof);
@@ -355,7 +356,7 @@ impl RollbackStateStore {
         let any_dirty = &mut ct.any_dirty;
         let Some(prof) = self.mem.restore(
             target_snap_id,
-            &mut device.rdram.mem,
+            device.rdram.active_slice_mut(),
             rdram_dirty,
             |off, len| {
                 // Invalidate CPU JIT code ONLY if restored granule overlaps compiled code words!
@@ -445,7 +446,7 @@ pub struct RollbackEngine {
     pub mute_audio: bool,
     pub shadow_gfx: bool,
     pub current_inputs: Option<[ui::input::InputData; 4]>,
-    pub camera_smooth: Option<camera_smooth::CameraSmoother>,
+    camera_smooth: Option<camera_smooth::CameraSmoother>,
     pending_ops: VecDeque<AdvanceOp>,
     active_op: Option<AdvanceOp>,
     last_resim_start: Option<Instant>,
@@ -472,6 +473,7 @@ impl RollbackEngine {
         let game_crc = ui::storage::get_game_crc(rom_contents);
 
         let mut net = RollbackNet::new();
+        net.set_suggestion_profile(net::InputSuggestionProfile::from_rom(rom_contents));
         if let Some(d) = resolved.input_delay {
             net.set_input_delay(d);
         }
@@ -575,6 +577,24 @@ impl RollbackEngine {
         if self.resimulating != resim {
             self.resimulating = resim;
             ui::video::set_resimulating(resim);
+        }
+    }
+
+    pub fn on_hidden_gfx_task(&mut self, rdram: &[u8]) {
+        if let Some(cs) = &mut self.camera_smooth {
+            cs.note_hidden_gfx(rdram);
+        }
+    }
+
+    pub fn on_shown_gfx_task(
+        &mut self,
+        rsp_mem: &[u8; 0x2000],
+        rdram: &mut [u8],
+        undo: &mut Vec<(usize, Vec<u8>)>,
+    ) {
+        if let Some(cs) = &mut self.camera_smooth {
+            let data_ptr = u32::from_be_bytes(rsp_mem[0xFF0..0xFF4].try_into().unwrap());
+            cs.prepare_shown_gfx(rdram, data_ptr, undo);
         }
     }
 
@@ -1016,9 +1036,10 @@ fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Devic
             {
                 let mut diff_pages = Vec::new();
                 let mut first_diffs = Vec::new();
-                for p in 0..(device.rdram.mem.len() / 4096) {
+                let active_rdram = device.rdram.active_slice();
+                for p in 0..(active_rdram.len() / 4096) {
                     let s = p * 4096;
-                    if device.rdram.mem[s..s + 4096] != exp_bytes[s..s + 4096] {
+                    if active_rdram[s..s + 4096] != exp_bytes[s..s + 4096] {
                         diff_pages.push(p);
                         if first_diffs.len() < 8 {
                             for off in (s..s + 4096).step_by(4) {
@@ -1128,7 +1149,7 @@ fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Devic
             }
             st.run_a.push((cur_frame, ram_hash, core_hash, inputs));
             if st.audit_diff {
-                st.run_a_ram.push(device.rdram.mem.clone());
+                st.run_a_ram.push(device.rdram.active_slice().to_vec());
             }
             rb.current_inputs = Some(inputs);
         } else if !st.run_a.is_empty() {
@@ -1138,7 +1159,7 @@ fn handle_self_test_boundary(rb: &mut RollbackEngine, device: &mut device::Devic
             }
             st.run_a.push((cur_frame, ram_hash, core_hash, inputs));
             if st.audit_diff {
-                st.run_a_ram.push(device.rdram.mem.clone());
+                st.run_a_ram.push(device.rdram.active_slice().to_vec());
             }
 
             if st.run_a.len() as i32 > st.depth {

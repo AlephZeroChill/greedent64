@@ -30,6 +30,28 @@ pub struct Rdram {
 }
 
 impl Rdram {
+    /// Active usable RDRAM length (`size + extra_ram`, clamped to `mem.len()`).
+    /// When `extra_ram > 0`, `mem` is padded to a 16 MiB power-of-2 for the CPU JIT fast path,
+    /// while `active_len()` stays at exact `0x800000 + extra_ram` (e.g. `0x811000`).
+    #[inline]
+    pub fn active_len(&self) -> usize {
+        (self.size as usize)
+            .saturating_add(self.extra_ram as usize)
+            .min(self.mem.len())
+    }
+
+    #[inline]
+    pub fn active_slice(&self) -> &[u8] {
+        let len = self.active_len();
+        &self.mem[..len]
+    }
+
+    #[inline]
+    pub fn active_slice_mut(&mut self) -> &mut [u8] {
+        let len = self.active_len();
+        &mut self.mem[..len]
+    }
+
     /// Clone `other` into `self`, reusing `self.mem`'s allocation so it is not reallocated
     /// (and keeps its address, which the RDP holds) when the sizes match.
     pub fn clone_state_from(&mut self, other: &Rdram) {
@@ -56,7 +78,7 @@ pub fn read_mem_fast(
     u32::from_ne_bytes(
         device
             .rdram
-            .mem
+            .active_slice()
             .get(masked_address..masked_address + 4)
             .unwrap_or(&[0; 4])
             .try_into()
@@ -88,7 +110,7 @@ pub fn read_mem(
     u32::from_ne_bytes(
         device
             .rdram
-            .mem
+            .active_slice()
             .get(masked_address..masked_address + 4)
             .unwrap_or(&[0; 4])
             .try_into()
@@ -103,26 +125,22 @@ pub fn write_mem(device: &mut device::Device, address: u64, value: u32, mask: u3
         ui::video::check_rdram_write(masked_address as u32, 4);
     }
 
+    let active_len = device.rdram.active_len();
+    if masked_address + 4 > active_len {
+        return;
+    }
+
     let old_data = u32::from_ne_bytes(
-        device
-            .rdram
-            .mem
-            .get(masked_address..masked_address + 4)
-            .unwrap_or(&[0; 4])
+        device.rdram.mem[masked_address..masked_address + 4]
             .try_into()
-            .unwrap_or_default(),
+            .unwrap(),
     );
     let mut data = old_data;
     device::memory::masked_write_32(&mut data, value, mask);
     if data != old_data {
         device.jit.invalidate_cpu_word(masked_address as u64);
     }
-    device
-        .rdram
-        .mem
-        .get_mut(masked_address..masked_address + 4)
-        .unwrap_or(&mut [0; 4])
-        .copy_from_slice(&data.to_ne_bytes());
+    device.rdram.mem[masked_address..masked_address + 4].copy_from_slice(&data.to_ne_bytes());
 }
 
 pub fn set_write_handler(
@@ -167,7 +185,7 @@ pub fn write_mem_repeat(device: &mut device::Device, address: u64, value: u32, m
         };
         if let Some(word) = device
             .rdram
-            .mem
+            .active_slice_mut()
             .get_mut(masked_address + offset..masked_address + offset + 4)
         {
             let mut data = u32::from_ne_bytes(word.try_into().unwrap());

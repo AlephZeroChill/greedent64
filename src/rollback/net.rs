@@ -187,10 +187,88 @@ fn axis_worse(p: i32, s: i32, r: i32) -> bool {
     (s - r).abs() > (p - r).abs()
 }
 
+/// Game-specific input suggestion classifier profile for subframe rollback.
+///
+/// Selected from the N64 cartridge header at session boot so SSB64/Smash Remix gets
+/// exact decomp-derived stick/SDI/attack-cone zones while other N64 titles use generic
+/// analog buckets.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InputSuggestionProfile {
+    GenericN64,
+    Ssb64,
+}
+
+impl InputSuggestionProfile {
+    pub fn from_rom(rom_contents: &[u8]) -> Self {
+        // N64 ROM cart ID sits at 0x3B..0x3E (`NAL` = Super Smash Bros. US/JP/EU & Smash Remix).
+        if rom_contents.len() >= 0x3F && &rom_contents[0x3B..0x3E] == b"NAL" {
+            Self::Ssb64
+        } else {
+            Self::GenericN64
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GenericN64 => "generic",
+            Self::Ssb64 => "ssb64",
+        }
+    }
+}
+
+#[inline]
+fn generic_n64_axis_zone(v: i32) -> i8 {
+    let a = v.abs();
+    let mag = if a <= 12 {
+        0
+    } else if a <= 35 {
+        1
+    } else if a <= 62 {
+        2
+    } else {
+        3
+    };
+    if v < 0 { -mag } else { mag }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct GenericN64Zones {
+    x: i8,
+    y: i8,
+}
+
+impl GenericN64Zones {
+    #[inline]
+    fn of(input: WireInput) -> Self {
+        Self {
+            x: generic_n64_axis_zone(input.stick_x() as i32),
+            y: generic_n64_axis_zone(input.stick_y() as i32),
+        }
+    }
+}
+
+/// Returns true if `next` crosses a digital button edge or a profile-specific stick threshold.
+#[inline]
+pub fn meaningful_change_for(
+    profile: InputSuggestionProfile,
+    prev: WireInput,
+    next: WireInput,
+) -> bool {
+    if prev.buttons() != next.buttons() {
+        return true;
+    }
+    match profile {
+        InputSuggestionProfile::Ssb64 => Ssb64Zones::of(prev) != Ssb64Zones::of(next),
+        InputSuggestionProfile::GenericN64 => {
+            GenericN64Zones::of(prev) != GenericN64Zones::of(next)
+        }
+    }
+}
+
 /// Returns true if `next` crosses a digital button edge or an SSB64 stick/SDI/angle threshold.
 #[inline]
 pub fn meaningful_change(prev: WireInput, next: WireInput) -> bool {
-    prev.buttons() != next.buttons() || Ssb64Zones::of(prev) != Ssb64Zones::of(next)
+    meaningful_change_for(InputSuggestionProfile::Ssb64, prev, next)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -236,6 +314,7 @@ enum SuggestDecision {
 
 #[derive(Clone, Debug)]
 struct SuggestSenderState {
+    profile: InputSuggestionProfile,
     rules: SuggestRules,
     sugg_frame: i32,
     cross_frame: i32,
@@ -244,8 +323,9 @@ struct SuggestSenderState {
 }
 
 impl SuggestSenderState {
-    fn new(rules: SuggestRules) -> Self {
+    fn new(rules: SuggestRules, profile: InputSuggestionProfile) -> Self {
         Self {
+            profile,
             rules,
             sugg_frame: -1,
             cross_frame: -1,
@@ -282,7 +362,7 @@ impl SuggestSenderState {
             SuggestRules::All => {
                 if !buttons_differ && analog_sent >= ANALOG_PER_FRAME_ALL {
                     SuggestDecision::HoldBack
-                } else if meaningful_change(known, cur) {
+                } else if meaningful_change_for(self.profile, known, cur) {
                     self.cross_frame = target_frame;
                     SuggestDecision::Crossing
                 } else {
@@ -290,7 +370,7 @@ impl SuggestSenderState {
                 }
             }
             SuggestRules::Cross | SuggestRules::Follow => {
-                if meaningful_change(known, cur) {
+                if meaningful_change_for(self.profile, known, cur) {
                     self.cross_frame = target_frame;
                     SuggestDecision::Crossing
                 } else if self.rules == SuggestRules::Follow
@@ -299,14 +379,26 @@ impl SuggestSenderState {
                         .last_sent
                         .is_none_or(|t| now.saturating_duration_since(t) >= FOLLOW_GAP)
                 {
-                    let kx = clamp_ssb64_axis(known.stick_x());
-                    let ky = clamp_ssb64_axis(known.stick_y());
-                    let cx = clamp_ssb64_axis(cur.stick_x());
-                    let cy = clamp_ssb64_axis(cur.stick_y());
+                    let (kx, ky, cx, cy, gate_max) = match self.profile {
+                        InputSuggestionProfile::Ssb64 => (
+                            clamp_ssb64_axis(known.stick_x()),
+                            clamp_ssb64_axis(known.stick_y()),
+                            clamp_ssb64_axis(cur.stick_x()),
+                            clamp_ssb64_axis(cur.stick_y()),
+                            SSB64_STICK_MAX,
+                        ),
+                        InputSuggestionProfile::GenericN64 => (
+                            known.stick_x() as i32,
+                            known.stick_y() as i32,
+                            cur.stick_x() as i32,
+                            cur.stick_y() as i32,
+                            85,
+                        ),
+                    };
                     let dx = (cx - kx).abs();
                     let dy = (cy - ky).abs();
-                    let hit_gate = (cx.abs() == SSB64_STICK_MAX && kx.abs() < SSB64_STICK_MAX)
-                        || (cy.abs() == SSB64_STICK_MAX && ky.abs() < SSB64_STICK_MAX);
+                    let hit_gate = (cx.abs() >= gate_max && kx.abs() < gate_max)
+                        || (cy.abs() >= gate_max && ky.abs() < gate_max);
                     if dx >= FOLLOW_MIN_STICK_DELTA || dy >= FOLLOW_MIN_STICK_DELTA || hit_gate {
                         SuggestDecision::FollowUp
                     } else {
@@ -345,24 +437,13 @@ fn judge_by_bytes() -> bool {
 /// - `0`: suggestion fixed a button `prev` had wrong (and broke none).
 /// - `1`: buttons tied, and an SSB64 stick/SDI/50°-cone zone regressed vs `prev`.
 /// - `0`: otherwise (including harmless `±1` intra-zone jitter or `80..85` gate jitter).
-unsafe extern "C" fn suggestion_worse_cost(
-    prev_bytes: *const u8,
-    sugg_bytes: *const u8,
-    real_bytes: *const u8,
+#[inline]
+fn evaluate_suggestion_cost(
+    profile: InputSuggestionProfile,
+    prev: WireInput,
+    sugg: WireInput,
+    real: WireInput,
 ) -> u32 {
-    if prev_bytes.is_null() || sugg_bytes.is_null() || real_bytes.is_null() {
-        return 0;
-    }
-    let prev = WireInput {
-        data: u32::from_ne_bytes(unsafe { *(prev_bytes as *const [u8; 4]) }),
-    };
-    let sugg = WireInput {
-        data: u32::from_ne_bytes(unsafe { *(sugg_bytes as *const [u8; 4]) }),
-    };
-    let real = WireInput {
-        data: u32::from_ne_bytes(unsafe { *(real_bytes as *const [u8; 4]) }),
-    };
-
     let prev_wrong = prev.buttons() ^ real.buttons();
     let sugg_wrong = sugg.buttons() ^ real.buttons();
     if (sugg_wrong & !prev_wrong) != 0 {
@@ -373,22 +454,86 @@ unsafe extern "C" fn suggestion_worse_cost(
     }
 
     if judge_by_bytes() {
+        let clamp = |v: i8| match profile {
+            InputSuggestionProfile::Ssb64 => clamp_ssb64_axis(v),
+            InputSuggestionProfile::GenericN64 => v as i32,
+        };
         let err = |a: WireInput, b: WireInput| -> i32 {
-            let dx = (clamp_ssb64_axis(a.stick_x()) - clamp_ssb64_axis(b.stick_x())).abs();
-            let dy = (clamp_ssb64_axis(a.stick_y()) - clamp_ssb64_axis(b.stick_y())).abs();
+            let dx = (clamp(a.stick_x()) - clamp(b.stick_x())).abs();
+            let dy = (clamp(a.stick_y()) - clamp(b.stick_y())).abs();
             dx.max(dy)
         };
         return u32::from(err(sugg, real) > err(prev, real));
     }
 
-    let p = Ssb64Zones::of(prev);
-    let s = Ssb64Zones::of(sugg);
-    let r = Ssb64Zones::of(real);
-    let worse = axis_worse(p.x as i32, s.x as i32, r.x as i32)
-        || axis_worse(p.y as i32, s.y as i32, r.y as i32)
-        || (s.sdi != r.sdi && p.sdi == r.sdi)
-        || (s.attack_sector != r.attack_sector && p.attack_sector == r.attack_sector);
-    u32::from(worse)
+    match profile {
+        InputSuggestionProfile::Ssb64 => {
+            let p = Ssb64Zones::of(prev);
+            let s = Ssb64Zones::of(sugg);
+            let r = Ssb64Zones::of(real);
+            let worse = axis_worse(p.x as i32, s.x as i32, r.x as i32)
+                || axis_worse(p.y as i32, s.y as i32, r.y as i32)
+                || (s.sdi != r.sdi && p.sdi == r.sdi)
+                || (s.attack_sector != r.attack_sector && p.attack_sector == r.attack_sector);
+            u32::from(worse)
+        }
+        InputSuggestionProfile::GenericN64 => {
+            let p = GenericN64Zones::of(prev);
+            let s = GenericN64Zones::of(sugg);
+            let r = GenericN64Zones::of(real);
+            let worse = axis_worse(p.x as i32, s.x as i32, r.x as i32)
+                || axis_worse(p.y as i32, s.y as i32, r.y as i32);
+            u32::from(worse)
+        }
+    }
+}
+
+#[inline]
+unsafe fn decode_wire_inputs(
+    prev_bytes: *const u8,
+    sugg_bytes: *const u8,
+    real_bytes: *const u8,
+) -> Option<(WireInput, WireInput, WireInput)> {
+    if prev_bytes.is_null() || sugg_bytes.is_null() || real_bytes.is_null() {
+        return None;
+    }
+    Some((
+        WireInput {
+            data: u32::from_ne_bytes(unsafe { *(prev_bytes as *const [u8; 4]) }),
+        },
+        WireInput {
+            data: u32::from_ne_bytes(unsafe { *(sugg_bytes as *const [u8; 4]) }),
+        },
+        WireInput {
+            data: u32::from_ne_bytes(unsafe { *(real_bytes as *const [u8; 4]) }),
+        },
+    ))
+}
+
+unsafe extern "C" fn suggestion_worse_cost_ssb64(
+    prev_bytes: *const u8,
+    sugg_bytes: *const u8,
+    real_bytes: *const u8,
+) -> u32 {
+    let Some((prev, sugg, real)) =
+        (unsafe { decode_wire_inputs(prev_bytes, sugg_bytes, real_bytes) })
+    else {
+        return 0;
+    };
+    evaluate_suggestion_cost(InputSuggestionProfile::Ssb64, prev, sugg, real)
+}
+
+unsafe extern "C" fn suggestion_worse_cost_generic(
+    prev_bytes: *const u8,
+    sugg_bytes: *const u8,
+    real_bytes: *const u8,
+) -> u32 {
+    let Some((prev, sugg, real)) =
+        (unsafe { decode_wire_inputs(prev_bytes, sugg_bytes, real_bytes) })
+    else {
+        return 0;
+    };
+    evaluate_suggestion_cost(InputSuggestionProfile::GenericN64, prev, sugg, real)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -962,7 +1107,10 @@ impl RollbackNet {
             local_handle: -1,
             session_started: false,
             suggest_seq: 0,
-            suggest_sender: SuggestSenderState::new(SuggestRules::from_env()),
+            suggest_sender: SuggestSenderState::new(
+                SuggestRules::from_env(),
+                InputSuggestionProfile::GenericN64,
+            ),
             next_frame_wall: Instant::now(),
             sim_cfg: NetSimConfig::from_env(),
             shared_peers: Arc::new(Mutex::new(SharedPeers {
@@ -1000,6 +1148,10 @@ impl RollbackNet {
 
     pub fn is_configured(&self) -> bool {
         self.configured.load(Ordering::Acquire)
+    }
+
+    pub fn set_suggestion_profile(&mut self, profile: InputSuggestionProfile) {
+        self.suggest_sender.profile = profile;
     }
 
     pub fn is_connected(&self) -> bool {
@@ -1618,11 +1770,15 @@ impl RollbackNet {
         // Phase B: Create and sync GekkoNet session for all active slots (2–4P)
         self.shared_peers.lock().unwrap().phase = "starting".to_string();
         unsafe {
-            gekko::gekko_set_suggestion_judge(if self.subframe_enabled {
-                Some(suggestion_worse_cost)
+            let judge_cb: gekko::GekkoSuggestionJudge = if self.subframe_enabled {
+                Some(match self.suggest_sender.profile {
+                    InputSuggestionProfile::Ssb64 => suggestion_worse_cost_ssb64,
+                    InputSuggestionProfile::GenericN64 => suggestion_worse_cost_generic,
+                })
             } else {
                 None
-            });
+            };
+            gekko::gekko_set_suggestion_judge(judge_cb);
             let mut sess: *mut gekko::GekkoSession = std::ptr::null_mut();
             if !gekko::gekko_create(&mut sess, gekko::GekkoGameSession) || sess.is_null() {
                 let err = "gekko_create() failed".to_string();
@@ -2429,11 +2585,11 @@ mod tests {
         let r_a = press_a.data.to_ne_bytes();
         let r_n = neutral.data.to_ne_bytes();
         assert_eq!(
-            unsafe { suggestion_worse_cost(p.as_ptr(), s_a.as_ptr(), r_a.as_ptr()) },
+            unsafe { suggestion_worse_cost_ssb64(p.as_ptr(), s_a.as_ptr(), r_a.as_ptr()) },
             0
         );
         assert_eq!(
-            unsafe { suggestion_worse_cost(p.as_ptr(), s_a.as_ptr(), r_n.as_ptr()) },
+            unsafe { suggestion_worse_cost_ssb64(p.as_ptr(), s_a.as_ptr(), r_n.as_ptr()) },
             3
         );
 
@@ -2441,27 +2597,46 @@ mod tests {
         let p80 = gate_80.data.to_ne_bytes();
         let s85 = gate_85.data.to_ne_bytes();
         assert_eq!(
-            unsafe { suggestion_worse_cost(p80.as_ptr(), s85.as_ptr(), p80.as_ptr()) },
+            unsafe { suggestion_worse_cost_ssb64(p80.as_ptr(), s85.as_ptr(), p80.as_ptr()) },
             0
         );
 
         // Wrong stick zone (suggested Dash 56 when real stayed neutral) -> cost 1
         let s_dash = dash_or_fsmash.data.to_ne_bytes();
         assert_eq!(
-            unsafe { suggestion_worse_cost(p.as_ptr(), s_dash.as_ptr(), r_n.as_ptr()) },
+            unsafe { suggestion_worse_cost_ssb64(p.as_ptr(), s_dash.as_ptr(), r_n.as_ptr()) },
             1
         );
 
         // Suggestion moved partway toward real (prev=0, sugg=26, real=56) -> NOT worse (cost 0)
         let s_mid = walk_mid.data.to_ne_bytes();
         assert_eq!(
-            unsafe { suggestion_worse_cost(p.as_ptr(), s_mid.as_ptr(), s_dash.as_ptr()) },
+            unsafe { suggestion_worse_cost_ssb64(p.as_ptr(), s_mid.as_ptr(), s_dash.as_ptr()) },
             0
+        );
+
+        // GenericN64 profile ignores SSB64-specific 50-degree diagonal cone switches
+        // when both axes stay in the same generic magnitude bucket (36..=62).
+        assert!(!meaningful_change_for(
+            InputSuggestionProfile::GenericN64,
+            diag_fair,
+            diag_uair
+        ));
+        assert_eq!(
+            unsafe {
+                suggestion_worse_cost_generic(
+                    p.as_ptr(),
+                    pack_wire(0, 50, 0).data.to_ne_bytes().as_ptr(),
+                    r_n.as_ptr(),
+                )
+            },
+            1
         );
 
         // Follow-up sender rule: holds back pre-crossing noise, sends crossing, throttles follow-ups
         let t0 = Instant::now();
-        let mut sender = SuggestSenderState::new(SuggestRules::Follow);
+        let mut sender =
+            SuggestSenderState::new(SuggestRules::Follow, InputSuggestionProfile::Ssb64);
         assert_eq!(
             sender.evaluate(10, neutral, deadzone_wiggle, t0),
             SuggestDecision::HoldBack

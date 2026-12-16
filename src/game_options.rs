@@ -1494,6 +1494,46 @@ pub fn option_fnv1a_hash(patches: &[RomPatch], extra_ram: u32) -> u64 {
 /// Returns `Ok(None)` if `selection` is empty.
 /// Returns `Err(...)` without modifying a single byte of `rom` if no matching pack exists,
 /// an unknown/conflicting option or preset is requested, or any `expect` check fails.
+/// Aggregated metadata across all loaded packs for populating dynamic UI selectors.
+#[derive(Clone, Debug, Default)]
+pub struct GameOptionsCatalog {
+    /// `(preset_id, display_label)` in pack discovery order (excluding "Default").
+    pub presets: Vec<(String, String)>,
+    /// Optional enhancement toggles `(option_id, display_label)` such as `extraRam` audio packs.
+    pub extra_options: Vec<(String, String)>,
+}
+
+/// Build a deduplicated catalog of presets and enhancement options across all loaded packs.
+pub fn build_catalog() -> GameOptionsCatalog {
+    let mut catalog = GameOptionsCatalog::default();
+    let mut seen_presets = BTreeSet::new();
+    let mut seen_extra = BTreeSet::new();
+    for pack in load_all_packs() {
+        for preset in pack.presets {
+            if seen_presets.insert(preset.id.clone()) {
+                let label = if pack.is_custom {
+                    format!("{} (custom)", preset.label)
+                } else {
+                    preset.label
+                };
+                catalog.presets.push((preset.id, label));
+            }
+        }
+        for opt in pack.options {
+            if !opt.hidden && !opt.retired && opt.extra_ram > 0 && seen_extra.insert(opt.id.clone())
+            {
+                let label = if pack.is_custom {
+                    format!("{} (custom)", opt.label)
+                } else {
+                    opt.label
+                };
+                catalog.extra_options.push((opt.id, label));
+            }
+        }
+    }
+    catalog
+}
+
 pub fn apply_game_options(
     rom: &mut [u8],
     selection: &GameOptionsSelection,
@@ -1509,6 +1549,44 @@ pub fn apply_game_options(
     };
 
     apply_pack_selection(rom, &pack, selection, player_count).map(Some)
+}
+
+/// Best-effort variant for GUI-persisted selections: silently returns `Ok(None)` when the
+/// launched ROM has no matching pack or none of the selected IDs belong to that pack,
+/// while still validating patches atomically whenever any option matches.
+pub fn apply_game_options_optional(
+    rom: &mut [u8],
+    selection: &GameOptionsSelection,
+    player_count: usize,
+) -> Result<Option<AppliedGameOptions>, String> {
+    if selection.is_empty() {
+        return Ok(None);
+    }
+    let Some(pack) = find_pack_for_rom(rom) else {
+        return Ok(None);
+    };
+    let filtered = GameOptionsSelection {
+        preset: selection
+            .preset
+            .as_ref()
+            .filter(|id| pack.find_preset(id).is_some())
+            .cloned(),
+        options: selection
+            .options
+            .iter()
+            .filter(|id| pack.resolve_option_token(id).is_some())
+            .cloned()
+            .collect(),
+        stage_list: selection
+            .stage_list
+            .as_ref()
+            .filter(|_| pack.options.iter().any(|o| o.stage_list.is_some()))
+            .cloned(),
+    };
+    if filtered.is_empty() {
+        return Ok(None);
+    }
+    apply_pack_selection(rom, &pack, &filtered, player_count).map(Some)
 }
 
 pub fn apply_pack_selection(

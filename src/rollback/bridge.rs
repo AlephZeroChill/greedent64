@@ -99,8 +99,9 @@ impl ModsRoomConfig {
             .and_then(|b| b.get("hash"))
             .and_then(|x| x.as_str())
             .unwrap_or("");
-        if hash.len() != BUILD_HASH_LEN
-            || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        if !hash.is_empty()
+            && (hash.len() != BUILD_HASH_LEN
+                || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
         {
             return Err("--mods-room: build.hash must be 64 lowercase hex digits".to_string());
         }

@@ -125,7 +125,6 @@ pub struct GameSettings {
     pub load_savestate_slot: Option<u32>,
     pub rng_seed: Option<u64>,
     pub blank_save: bool,
-    pub game_options: crate::game_options::GameOptionsSelection,
 }
 
 pub struct SpeedLimiter {
