@@ -16,6 +16,7 @@
 //! - [`harness::RollbackHarness`]: BrawlOnline v1 JSON-over-TCP automation harness.
 
 pub mod bridge;
+pub mod camera_smooth;
 pub mod ffi;
 pub mod harness;
 pub mod mem;
@@ -444,6 +445,7 @@ pub struct RollbackEngine {
     pub mute_audio: bool,
     pub shadow_gfx: bool,
     pub current_inputs: Option<[ui::input::InputData; 4]>,
+    pub camera_smooth: Option<camera_smooth::CameraSmoother>,
     pending_ops: VecDeque<AdvanceOp>,
     active_op: Option<AdvanceOp>,
     last_resim_start: Option<Instant>,
@@ -538,6 +540,7 @@ impl RollbackEngine {
             mute_audio: resolved.mute_audio,
             shadow_gfx: !has_env("NO_GFX_RSP_SKIP"),
             current_inputs: None,
+            camera_smooth: camera_smooth::CameraSmoother::from_rom(rom_contents),
             pending_ops: VecDeque::with_capacity(16),
             active_op: None,
             last_resim_start: None,
@@ -577,6 +580,9 @@ impl RollbackEngine {
 
     pub fn shutdown(&mut self) {
         self.set_resimulating(false);
+        if let Some(cs) = &mut self.camera_smooth {
+            cs.reset();
+        }
         if !self.last_hud_text.is_empty() {
             self.last_hud_text.clear();
             ui::video::set_rollback_hud(None);
@@ -623,6 +629,17 @@ impl RollbackEngine {
             b.update_session_telemetry(self.net.build_session_json(), self.net.probe_state());
         }
         if let Some(h) = &self.harness {
+            let mut rollback_timings = self.store.timings.to_json();
+            if let Some(obj) = rollback_timings.as_object_mut() {
+                obj.insert(
+                    "camera_smooth".into(),
+                    serde_json::json!({
+                        "enabled": self.camera_smooth.is_some(),
+                        "rollbacks_smoothed": self.camera_smooth.as_ref().map_or(0, |c| c.rollbacks_smoothed),
+                        "frames_smoothed": self.camera_smooth.as_ref().map_or(0, |c| c.frames_smoothed),
+                    }),
+                );
+            }
             h.update_snapshots(HarnessSnapshots {
                 game_crc: self.game_crc.clone(),
                 build_hash: self.build_hash.clone(),
@@ -635,7 +652,7 @@ impl RollbackEngine {
                 netplay_status: net_status,
                 online_status,
                 mods_status,
-                rollback_timings: self.store.timings.to_json(),
+                rollback_timings,
             });
         }
     }
