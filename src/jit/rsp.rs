@@ -729,8 +729,12 @@ impl RspJit {
                     let ds_insn = instrs[(ds_pc >> 2) as usize];
                     let ds_op = ds_insn.opcode;
 
-                    // Rare edge case: branch/cop0 in a delay slot -> defer to interpreter
-                    if is_branch_or_jump(ds_op) || is_cop0_op(ds_op) {
+                    // Rare edge cases: branch/cop0 in a delay slot, or a 2-instruction
+                    // conditional poll loop (upstream #1481 sets sync_point on taken
+                    // branch to `pc - 4`) -> defer to interpreter for exact sync_point timing.
+                    let is_two_insn_poll_branch = !matches!(op >> 26, 0 | 2 | 3)
+                        && branch_target(pc, op) == Some(pc.wrapping_sub(4) & 0xFFC);
+                    if is_branch_or_jump(ds_op) || is_cop0_op(ds_op) || is_two_insn_poll_branch {
                         vpr_cache.flush_all(&mut fb, &helpers);
                         reg_cache.flush_all(&mut fb, &helpers);
                         pipe.flush(&mut fb, &helpers);
